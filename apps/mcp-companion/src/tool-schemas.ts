@@ -198,7 +198,53 @@ export const RegionOpSchema = z.object({
   allowLimitIncrease: z.boolean().optional(),
   blockType: z.string().optional(),
   replacementBlock: z.string().optional(),
+  pattern: z.string().optional(),
+  seed: z.number().optional(),
 });
+
+export const ExpandSelectionSchema = z.object({
+  direction: z.enum(['north', 'south', 'east', 'west', 'up', 'down', 'all']),
+  amount: z.number(),
+}).merge(CommonArgs);
+
+export const SnapSelectionToChunksSchema = CommonArgs;
+
+export const RotateClipboardSchema = z.object({
+  entryId: z.string().optional(),
+  rotationY: z.union([z.literal(90), z.literal(180), z.literal(270)]),
+}).merge(CommonArgs);
+
+export const FlipClipboardSchema = z.object({
+  entryId: z.string().optional(),
+  axis: z.enum(['x', 'z']),
+}).merge(CommonArgs);
+
+export const BrushStrokeSchema = z.object({
+  center: z.array(z.number()).length(3),
+  radius: z.number(),
+  shape: z.enum(['sphere', 'cylinder', 'cube', 'flatten', 'smooth']),
+  block: z.string().optional(),
+  pattern: z.string().optional(),
+  replaceAirOnly: z.boolean().optional(),
+  maskBlock: z.string().optional(),
+  seed: z.number().optional(),
+  symmetry: z.object({
+    axis: z.enum(['x', 'z', 'xz']),
+    pivot: z.array(z.number()).length(3),
+  }).optional(),
+  dryRun: z.boolean().optional(),
+}).merge(CommonArgs);
+
+export const AnalyzeChunkBudgetsSchema = z.object({
+  limits: z.object({
+    tripwires: z.number().optional(),
+    dispensers: z.number().optional(),
+    hoppers: z.number().optional(),
+    pistons: z.number().optional(),
+    observers: z.number().optional(),
+    containers: z.number().optional(),
+  }).optional(),
+}).merge(CommonArgs);
 
 export const CopySelectionSchema = CommonArgs;
 
@@ -484,12 +530,17 @@ export const TOOL_SCHEMAS = {
   list_selections: ListSelectionsSchema,
   select_region: SelectRegionSchema,
   remove_region: RemoveRegionSchema,
+  expand_selection: ExpandSelectionSchema,
+  snap_selection_to_chunks: SnapSelectionToChunksSchema,
   fill_selection: RegionOpSchema,
   replace_selection: RegionOpSchema,
   delete_selection: RegionOpSchema,
   copy_selection: CopySelectionSchema,
   cut_selection: RegionOpSchema,
   paste_clipboard: PasteClipboardSchema,
+  rotate_clipboard: RotateClipboardSchema,
+  flip_clipboard: FlipClipboardSchema,
+  brush_stroke: BrushStrokeSchema,
   hollow_selection: RegionOpSchema,
   walls_selection: RegionOpSchema,
   move_selection: RegionOpSchema,
@@ -500,6 +551,7 @@ export const TOOL_SCHEMAS = {
   get_block: GetBlockSchema,
   inspect_region: InspectRegionSchema,
   analyze_structures: AnalyzeStructuresSchema,
+  analyze_chunk_budgets: AnalyzeChunkBudgetsSchema,
   render_schematic_view: RenderSchematicViewSchema,
   select_structure: SelectStructureSchema,
   generate_shape: GenerateShapeSchema,

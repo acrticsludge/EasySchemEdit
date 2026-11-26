@@ -34,6 +34,7 @@ export const EXTENDED_READ_TOOLS: ReadonlySet<string> = new Set([
   'get_block',
   'inspect_region',
   'analyze_structures',
+  'analyze_chunk_budgets',
   'render_schematic_view',
   'select_structure',
   'list_selections',
@@ -46,6 +47,11 @@ export const EXTENDED_READ_TOOLS: ReadonlySet<string> = new Set([
 export const EXTENDED_IMMEDIATE_TOOLS: ReadonlySet<string> = new Set([
   'set_block',
   'set_blocks',
+  'brush_stroke',
+  'rotate_clipboard',
+  'flip_clipboard',
+  'expand_selection',
+  'snap_selection_to_chunks',
   'generate_shape',
   'generate_structure',
   'generate_build',
@@ -99,14 +105,19 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
   list_selections: 'List all saved selection regions and active region ID',
   select_region: 'Set the active selection region by ID or index',
   remove_region: 'Remove a saved selection region by ID or index',
-  fill_selection: 'Fill selection region with a block type (destructive, two-phase)',
-  replace_selection: 'Replace matched blocks in selection region (destructive, two-phase)',
+  expand_selection: 'Expand or contract the active selection region in a direction or all directions',
+  snap_selection_to_chunks: 'Snap the X and Z bounds of the active selection outward to 16x16 chunk boundaries',
+  fill_selection: 'Fill selection region with a block type or weighted pattern (destructive, two-phase)',
+  replace_selection: 'Replace matched blocks in selection region with block or weighted pattern (destructive, two-phase)',
   delete_selection: 'Delete blocks in selection region (destructive, two-phase)',
   copy_selection: 'Copy selection region to the clipboard',
   cut_selection: 'Cut selection region to clipboard (destructive, two-phase)',
   paste_clipboard: 'Paste clipboard contents at target position',
+  rotate_clipboard: 'Rotate a clipboard entry clockwise around Y by 90, 180, or 270 degrees',
+  flip_clipboard: 'Mirror/flip a clipboard entry across the X or Z axis',
+  brush_stroke: 'Apply a 3D brush stroke (sphere, cylinder, cube, flatten, smooth) with optional pattern and symmetry',
   hollow_selection: 'Hollow selection region with specified shell thickness (destructive, two-phase)',
-  walls_selection: 'Create walls around selection region (destructive, two-phase)',
+  walls_selection: 'Create walls around selection region with block or weighted pattern (destructive, two-phase)',
   move_selection: 'Move blocks within selection region by offset (destructive, two-phase)',
   stack_region: 'Repeat and stack a region of blocks count times with an offset',
   copy_paste_region: 'Copy blocks from source bounds and paste at target origin',
@@ -115,6 +126,7 @@ export const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_block: 'Get effective block state at a world coordinate',
   inspect_region: 'Scan a region in world space and return block counts and voxel details',
   analyze_structures: 'Analyze schematic structures, architectural classifications, spatial layout, and generate multi-view PNG renderings',
+  analyze_chunk_budgets: 'Analyze per-chunk (16x16 XZ) technical/redstone block counts and flag budget violations',
   render_schematic_view: 'Render a 2D/3D software preview PNG of the schematic or a specific structure',
   select_structure: 'Select a structure in the schematic by ID, name, category, or largest/tallest',
   generate_shape: 'Procedurally generate 3D geometric shapes (box, sphere, ellipsoid, cylinder, pyramid, cone, arch, line, roof, stairs, torus)',
@@ -170,6 +182,26 @@ export function zodTypeToJson(zType: any): Record<string, unknown> {
   }
   if (typeName === 'ZodEnum') {
     return { type: 'string', enum: zType._def.values };
+  }
+  if (typeName === 'ZodLiteral') {
+    const val = zType._def.value;
+    return {
+      type: typeof val === 'number' ? 'number' : typeof val === 'boolean' ? 'boolean' : 'string',
+      enum: [val],
+    };
+  }
+  if (typeName === 'ZodUnion') {
+    const options = zType._def.options ?? [];
+    const literals = options.every((o: any) => o?._def?.typeName === 'ZodLiteral');
+    if (literals && options.length > 0) {
+      const values = options.map((o: any) => o._def.value);
+      const firstType = typeof values[0];
+      return {
+        type: firstType === 'number' ? 'number' : firstType === 'boolean' ? 'boolean' : 'string',
+        enum: values,
+      };
+    }
+    return { anyOf: options.map((o: any) => zodTypeToJson(o)) };
   }
   if (typeName === 'ZodArray') {
     const itemType = zType._def.type;

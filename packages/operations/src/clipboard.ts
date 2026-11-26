@@ -25,6 +25,7 @@ import {
   CANONICAL_AIR,
   VANILLA_AIR_LIKE,
 } from '../../domain/block-state.ts';
+import { REGISTRY } from '../../domain/block-state-transforms.ts';
 
 // ============================================================================
 // Clipboard types
@@ -42,6 +43,7 @@ export interface ClipboardData {
   biomes: unknown;
   anchor: Vec3i;       // minimum corner of copied selection
   bounds: Bounds3i;    // copied region bounds
+  dimensions?: Vec3i;
 }
 
 export interface ClipboardEntry {
@@ -428,6 +430,133 @@ export class ClipboardManager {
       this.clipboard.set(entry.id, entry);
     }
   }
+
+  // Rotate a stored clipboard entry (defaults to the most recent entry) in-place around Y.
+  rotateEntry(entryId?: string, rotationY: 90 | 180 | 270 = 90): ClipboardEntry | null {
+    const entry = entryId ? this.clipboard.get(entryId) : this.listEntries().pop();
+    if (!entry) return null;
+    const transformed = rotateClipboardEntry(entry, rotationY);
+    this.clipboard.set(transformed.id, transformed);
+    return transformed;
+  }
+
+  // Flip (mirror) a stored clipboard entry (defaults to the most recent entry) across X or Z.
+  flipEntry(entryId?: string, axis: 'x' | 'z' = 'x'): ClipboardEntry | null {
+    const entry = entryId ? this.clipboard.get(entryId) : this.listEntries().pop();
+    if (!entry) return null;
+    const transformed = flipClipboardEntry(entry, axis);
+    this.clipboard.set(transformed.id, transformed);
+    return transformed;
+  }
+}
+
+// ============================================================================
+// Clipboard transform helpers
+// ============================================================================
+
+function transformClipboardEntry(
+  entry: ClipboardEntry,
+  transformPos: (x: number, y: number, z: number) => [number, number, number],
+  transformState: (state: BlockStateId) => BlockStateId,
+  swapXZOnEmpty: boolean,
+): ClipboardEntry {
+  const { data } = entry;
+  if (data.blocks.length === 0) {
+    const origW = Math.max(0, data.bounds.maxExclusive[0] - data.bounds.min[0]);
+    const origH = Math.max(0, data.bounds.maxExclusive[1] - data.bounds.min[1]);
+    const origD = Math.max(0, data.bounds.maxExclusive[2] - data.bounds.min[2]);
+    const dims: Vec3i = swapXZOnEmpty ? [origD, origH, origW] : [origW, origH, origD];
+    return {
+      ...entry,
+      data: {
+        ...data,
+        blocks: [],
+        anchor: [0, 0, 0],
+        bounds: { min: [0, 0, 0], maxExclusive: [...dims] as Vec3i },
+        dimensions: dims,
+      },
+    };
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  const rawTransformed = data.blocks.map((bd) => {
+    const relX = bd.localPos[0] - data.anchor[0];
+    const relY = bd.localPos[1] - data.anchor[1];
+    const relZ = bd.localPos[2] - data.anchor[2];
+    const [tx, ty, tz] = transformPos(relX, relY, relZ);
+
+    if (tx < minX) minX = tx;
+    if (ty < minY) minY = ty;
+    if (tz < minZ) minZ = tz;
+    if (tx > maxX) maxX = tx;
+    if (ty > maxY) maxY = ty;
+    if (tz > maxZ) maxZ = tz;
+
+    return {
+      pos: [tx, ty, tz] as Vec3i,
+      state: transformState(bd.state),
+    };
+  });
+
+  const normalizedBlocks: ClipboardBlockData[] = rawTransformed.map((tb) => ({
+    localPos: [tb.pos[0] - minX, tb.pos[1] - minY, tb.pos[2] - minZ] as Vec3i,
+    state: tb.state,
+  }));
+
+  const dims: Vec3i = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
+  const bounds: Bounds3i = {
+    min: [0, 0, 0],
+    maxExclusive: [...dims] as Vec3i,
+  };
+
+  return {
+    ...entry,
+    data: {
+      ...data,
+      blocks: normalizedBlocks,
+      anchor: [0, 0, 0],
+      bounds,
+      dimensions: dims,
+    },
+  };
+}
+
+/**
+ * Rotates a ClipboardEntry around the Y axis (90, 180, or 270 degrees),
+ * re-normalizing the minimum offset to [0, 0, 0] and transforming block-state properties.
+ */
+export function rotateClipboardEntry(
+  entry: ClipboardEntry,
+  rotationY: 90 | 180 | 270 = 90,
+): ClipboardEntry {
+  return transformClipboardEntry(
+    entry,
+    (x, y, z) => applyRotation(x, y, z, rotationY),
+    (state) => REGISTRY.transformRotate(state, rotationY).result,
+    rotationY === 90 || rotationY === 270,
+  );
+}
+
+/**
+ * Flips (mirrors) a ClipboardEntry across the X or Z axis,
+ * re-normalizing the minimum offset to [0, 0, 0] and transforming block-state properties.
+ */
+export function flipClipboardEntry(
+  entry: ClipboardEntry,
+  axis: 'x' | 'z' = 'x',
+): ClipboardEntry {
+  return transformClipboardEntry(
+    entry,
+    (x, y, z) => applyMirror(x, y, z, axis),
+    (state) => REGISTRY.transformMirror(state, axis).result,
+    false,
+  );
 }
 
 // ============================================================================

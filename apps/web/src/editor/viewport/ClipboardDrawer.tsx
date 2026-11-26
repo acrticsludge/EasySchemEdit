@@ -18,6 +18,8 @@ export interface ClipboardDrawerProps {
   onToggleOpen: () => void;
   onSelectPasteEntry: (entryId: string) => void;
   onDeleteEntry: (entryId: string) => void;
+  onRotateEntry?: (entryId: string) => void;
+  onFlipEntry?: (entryId: string, axis: 'x' | 'z') => void;
   onClearAll?: () => void;
   className?: string;
   style?: React.CSSProperties;
@@ -43,23 +45,31 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
   onToggleOpen,
   onSelectPasteEntry,
   onDeleteEntry,
+  onRotateEntry,
+  onFlipEntry,
   onClearAll,
   className = '',
   style,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Cache thumbnail previews by entry ID so rendering is only done once per copy
-  const [previewCache, setPreviewCache] = useState<Record<string, string | null>>({});
+  // Cache thumbnail previews by entry ID + object reference so rotate/flip refreshes thumbnails
+  const [previewCache, setPreviewCache] = useState<
+    Record<string, { entry: ClipboardEntry; url: string | null }>
+  >({});
 
   useEffect(() => {
     let hasNew = false;
-    const additions: Record<string, string | null> = {};
+    const additions: Record<string, { entry: ClipboardEntry; url: string | null }> = {};
 
     for (const entry of entries) {
       if (!entry?.id) continue;
-      if (!(entry.id in previewCache)) {
-        additions[entry.id] = renderClipboardPreviewDataUrl(entry, 160);
+      const existing = previewCache[entry.id];
+      if (!existing || existing.entry !== entry) {
+        additions[entry.id] = {
+          entry,
+          url: renderClipboardPreviewDataUrl(entry, 160),
+        };
         hasNew = true;
       }
     }
@@ -125,12 +135,12 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
             position: 'absolute',
             bottom: '44px',
             left: '0',
-            width: '280px',
-            maxHeight: '340px',
-            backgroundColor: 'color-mix(in srgb, var(--ink-800) 95%, transparent)',
+            width: '304px',
+            maxHeight: '360px',
+            backgroundColor: 'color-mix(in srgb, var(--ink-850) 96%, transparent)',
             backdropFilter: 'blur(8px)',
             WebkitBackdropFilter: 'blur(8px)',
-            border: '1px solid var(--ink-800)',
+            border: '1px solid var(--line-strong)',
             borderRadius: '8px',
             boxShadow: '0 12px 32px rgba(0, 0, 0, 0.65)',
             display: 'flex',
@@ -279,162 +289,204 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
                 const dims = getClipboardDimensions(entry);
                 const blockCount = getClipboardBlockCount(entry);
                 const isActive = activePasteEntryId === entry.id;
-                const preview = previewCache[entry.id];
+                const preview = previewCache[entry.id]?.url ?? null;
 
                 return (
                   <div
                     key={entry.id}
                     style={{
                       display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
+                      flexDirection: 'column',
+                      gap: '6px',
                       padding: '6px 8px',
-                      backgroundColor: isActive ? 'var(--ink-800)' : 'var(--ink-800)',
-                      border: isActive ? '1px solid var(--ok)' : '1px solid var(--ink-800)',
+                      backgroundColor: 'var(--ink-800)',
+                      border: isActive ? '1px solid var(--ok)' : '1px solid var(--line-strong)',
                       borderRadius: '6px',
                       transition: 'border-color 0.12s, background-color 0.12s',
                     }}
                   >
-                    {/* Isometric Thumbnail */}
-                    <div
-                      style={{
-                        width: '52px',
-                        height: '52px',
-                        flexShrink: 0,
-                        backgroundColor: 'var(--ink-900)',
-                        border: '1px solid var(--ink-800)',
-                        borderRadius: '4px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      {preview ? (
-                        <img
-                          src={preview}
-                          alt="Block preview"
-                          style={{
-                            width: '48px',
-                            height: '48px',
-                            objectFit: 'contain',
-                            imageRendering: 'auto',
-                          }}
-                        />
-                      ) : (
-                        <svg
-                          width="20"
-                          height="20"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="var(--signal)"
-                          strokeWidth="1.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-                          <polyline points="3.29 7 12 12 20.71 7" />
-                          <line x1="12" y1="22" x2="12" y2="12" />
-                        </svg>
-                      )}
-                    </div>
-
-                    {/* Metadata */}
-                    <div
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '2px',
-                      }}
-                    >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {/* Isometric Thumbnail */}
                       <div
                         style={{
-                          fontSize: '11px',
-                          fontWeight: 600,
-                          color: 'var(--text)',
-                          whiteSpace: 'nowrap',
+                          width: '52px',
+                          height: '52px',
+                          flexShrink: 0,
+                          backgroundColor: 'var(--ink-900)',
+                          border: '1px solid var(--line-strong)',
+                          borderRadius: '4px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
                           overflow: 'hidden',
-                          textOverflow: 'ellipsis',
                         }}
                       >
-                        {dims.width} × {dims.height} × {dims.depth}
+                        {preview ? (
+                          <img
+                            src={preview}
+                            alt="Block preview"
+                            style={{
+                              width: '48px',
+                              height: '48px',
+                              objectFit: 'contain',
+                              imageRendering: 'auto',
+                            }}
+                          />
+                        ) : (
+                          <svg
+                            width="20"
+                            height="20"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="var(--signal)"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+                            <polyline points="3.29 7 12 12 20.71 7" />
+                            <line x1="12" y1="22" x2="12" y2="12" />
+                          </svg>
+                        )}
                       </div>
-                      <div style={{ fontSize: '10px', color: 'var(--text-dim)' }}>
-                        {blockCount.toLocaleString()} {blockCount === 1 ? 'block' : 'blocks'}
-                      </div>
+
+                      {/* Metadata */}
                       <div
                         style={{
-                          fontSize: '9px',
-                          color: 'var(--text-faint)',
+                          flex: 1,
+                          minWidth: 0,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '2px',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            color: 'var(--text)',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {dims.width} × {dims.height} × {dims.depth}
+                        </div>
+                        <div style={{ fontSize: '10px', color: 'var(--text-dim)' }}>
+                          {blockCount.toLocaleString()} {blockCount === 1 ? 'block' : 'blocks'}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '9px',
+                            color: 'var(--text-faint)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          <span>{formatTimeAgo(entry.createdAt)}</span>
+                          <span>•</span>
+                          <span style={{ color: 'var(--signal)' }}>
+                            {entry.scope === 'effective-composite' ? 'composite' : 'single'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Actions: Paste & Delete */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                          alignItems: 'flex-end',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectPasteEntry(entry.id)}
+                          style={{
+                            padding: '3px 8px',
+                            fontSize: '10px',
+                            fontWeight: 600,
+                            borderRadius: '4px',
+                            cursor: 'pointer',
+                            border: isActive ? '1px solid var(--ok)' : '1px solid var(--line-strong)',
+                            backgroundColor: isActive ? 'var(--ok)' : 'var(--ink-850)',
+                            color: isActive ? 'var(--ink-900)' : 'var(--text)',
+                            transition: 'all 0.12s ease',
+                            outline: 'none',
+                          }}
+                          title={isActive ? 'Active for pasting (Ctrl+V)' : 'Select for paste'}
+                        >
+                          {isActive ? 'Active' : 'Paste'}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onDeleteEntry(entry.id)}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--text-faint)',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                            padding: '2px 4px',
+                            borderRadius: '3px',
+                            lineHeight: 1,
+                          }}
+                          title="Delete from clipboard"
+                          onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--danger)')}
+                          onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-faint)')}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Rotate / Flip Transform Row */}
+                    {(onRotateEntry || onFlipEntry) && (
+                      <div
+                        style={{
                           display: 'flex',
                           alignItems: 'center',
                           gap: '4px',
+                          paddingTop: '4px',
+                          borderTop: '1px solid var(--ink-850)',
                         }}
                       >
-                        <span>{formatTimeAgo(entry.createdAt)}</span>
-                        <span>•</span>
-                        <span
-                          style={{
-                            color: entry.scope === 'effective-composite' ? 'var(--signal)' : 'var(--signal)',
-                          }}
-                        >
-                          {entry.scope === 'effective-composite' ? 'composite' : 'single'}
-                        </span>
+                        {onRotateEntry && (
+                          <button
+                            type="button"
+                            onClick={() => onRotateEntry(entry.id)}
+                            title="Rotate clipboard entry 90° clockwise"
+                            style={transformMiniBtnStyle}
+                          >
+                            ↻ 90°
+                          </button>
+                        )}
+                        {onFlipEntry && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onFlipEntry(entry.id, 'x')}
+                              title="Flip clipboard entry along X axis"
+                              style={transformMiniBtnStyle}
+                            >
+                              ⇄ X
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onFlipEntry(entry.id, 'z')}
+                              title="Flip clipboard entry along Z axis"
+                              style={transformMiniBtnStyle}
+                            >
+                              ⇅ Z
+                            </button>
+                          </>
+                        )}
                       </div>
-                    </div>
-
-                    {/* Actions: Paste & Delete */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '4px',
-                        alignItems: 'flex-end',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onSelectPasteEntry(entry.id)}
-                        style={{
-                          padding: '3px 8px',
-                          fontSize: '10px',
-                          fontWeight: 600,
-                          borderRadius: '4px',
-                          cursor: 'pointer',
-                          border: isActive ? '1px solid var(--ok)' : '1px solid var(--ink-800)',
-                          backgroundColor: isActive ? 'var(--ok)' : 'var(--ink-800)',
-                          color: isActive ? 'var(--ink-900)' : 'var(--text)',
-                          transition: 'all 0.12s ease',
-                          outline: 'none',
-                        }}
-                        title={isActive ? 'Active for pasting (Ctrl+V)' : 'Select for paste'}
-                      >
-                        {isActive ? 'Active' : 'Paste'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => onDeleteEntry(entry.id)}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          color: 'var(--text-faint)',
-                          fontSize: '11px',
-                          cursor: 'pointer',
-                          padding: '2px 4px',
-                          borderRadius: '3px',
-                          lineHeight: 1,
-                        }}
-                        title="Delete from clipboard"
-                        onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--danger)')}
-                        onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-faint)')}
-                      >
-                        ✕
-                      </button>
-                    </div>
+                    )}
                   </div>
                 );
               })
@@ -527,4 +579,18 @@ export const ClipboardDrawer: React.FC<ClipboardDrawerProps> = ({
       </button>
     </div>
   );
+};
+
+const transformMiniBtnStyle: React.CSSProperties = {
+  flex: 1,
+  padding: '2px 6px',
+  fontSize: '10px',
+  fontWeight: 600,
+  borderRadius: '3px',
+  cursor: 'pointer',
+  border: '1px solid var(--line-strong)',
+  backgroundColor: 'var(--ink-850)',
+  color: 'var(--text-dim)',
+  transition: 'border-color 0.12s ease, color 0.12s ease',
+  outline: 'none',
 };

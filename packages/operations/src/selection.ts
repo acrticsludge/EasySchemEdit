@@ -2,6 +2,7 @@
 // Selection types: placement + cuboid, half-open bounds, anchor (SUBSPEC-D §3.1, §3.2).
 // Pure TypeScript, imports only from @easyschemedit/domain via relative paths.
 
+import type { Bounds3i, Vec3i } from '../../domain/types.ts';
 import type { Placement } from '../../domain/placement.ts';
 
 export type SelectionType = 'placement' | 'cuboid';
@@ -215,4 +216,98 @@ export function boundsIntersect(a: CuboidBounds, b: CuboidBounds): CuboidBounds 
 
 export function boundsVolume(bounds: CuboidBounds): number {
   return (bounds.maxX - bounds.minX) * (bounds.maxY - bounds.minY) * (bounds.maxZ - bounds.minZ);
+}
+
+// ============================================================================
+// Bounds3i manipulation helpers
+// ============================================================================
+
+export type SelectionExpandDirection =
+  | 'north'
+  | 'south'
+  | 'east'
+  | 'west'
+  | 'up'
+  | 'down'
+  | 'all';
+
+export function expandSelectionBounds(
+  bounds: Bounds3i,
+  direction: SelectionExpandDirection,
+  amount: number,
+): Bounds3i {
+  const min: [number, number, number] = [bounds.min[0], bounds.min[1], bounds.min[2]];
+  const maxExclusive: [number, number, number] = [
+    bounds.maxExclusive[0],
+    bounds.maxExclusive[1],
+    bounds.maxExclusive[2],
+  ];
+
+  switch (direction) {
+    case 'north':
+      min[2] = Math.min(maxExclusive[2], min[2] - amount);
+      break;
+    case 'south':
+      maxExclusive[2] = Math.max(min[2], maxExclusive[2] + amount);
+      break;
+    case 'west':
+      min[0] = Math.min(maxExclusive[0], min[0] - amount);
+      break;
+    case 'east':
+      maxExclusive[0] = Math.max(min[0], maxExclusive[0] + amount);
+      break;
+    case 'down':
+      min[1] = Math.min(maxExclusive[1], min[1] - amount);
+      break;
+    case 'up':
+      maxExclusive[1] = Math.max(min[1], maxExclusive[1] + amount);
+      break;
+    case 'all':
+      min[0] -= amount;
+      min[1] -= amount;
+      min[2] -= amount;
+      maxExclusive[0] += amount;
+      maxExclusive[1] += amount;
+      maxExclusive[2] += amount;
+      for (let i = 0; i < 3; i++) {
+        if (min[i]! > maxExclusive[i]!) {
+          const mid = Math.floor((min[i]! + maxExclusive[i]!) / 2);
+          min[i] = mid;
+          maxExclusive[i] = mid;
+        }
+      }
+      break;
+  }
+
+  return { min, maxExclusive };
+}
+
+export function shiftSelectionBounds(bounds: Bounds3i, delta: Vec3i): Bounds3i {
+  return {
+    min: [
+      bounds.min[0] + delta[0],
+      bounds.min[1] + delta[1],
+      bounds.min[2] + delta[2],
+    ],
+    maxExclusive: [
+      bounds.maxExclusive[0] + delta[0],
+      bounds.maxExclusive[1] + delta[1],
+      bounds.maxExclusive[2] + delta[2],
+    ],
+  };
+}
+
+export function snapBoundsToChunks(bounds: Bounds3i): Bounds3i {
+  return {
+    min: [
+      Math.floor(bounds.min[0] / 16) * 16,
+      bounds.min[1],
+      Math.floor(bounds.min[2] / 16) * 16,
+    ],
+    maxExclusive: [
+      Math.ceil(bounds.maxExclusive[0] / 16) * 16,
+      bounds.maxExclusive[1],
+      Math.ceil(bounds.maxExclusive[2] / 16) * 16,
+    ],
+  };
 }

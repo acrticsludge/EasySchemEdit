@@ -11,6 +11,8 @@ import {
   localBlockToWorld,
   worldBlockToLocal,
   computeOriginForWorldBlock,
+  REGISTRY,
+  formatBlockStateString,
   type Bounds3i,
   type Placement,
   type Project,
@@ -21,10 +23,21 @@ import {
   createCuboidSelection,
   generateStructure,
   generateShape,
+  applyBrushStroke,
+  expandSelectionBounds,
+  shiftSelectionBounds,
+  snapBoundsToChunks,
+  inspectRegionVoxels,
+  setVoxelBlocksBatch,
+  parseVoxelBlockState,
   type ClipboardEntry,
 } from '@easyschemedit/operations';
 import { packVxprojArchive, packVxprojArchiveAsync, unpackVxprojArchive, unpackVxprojArchiveAsync } from '@easyschemedit/persistence';
 import { toBlockStateId } from '../editor/viewport/region-hit.ts';
+import { isWeightedPatternInput } from '../editor/panels/panels-controller.ts';
+import { ShapeBuilderDialog } from '../editor/workflows/ShapeBuilderDialog.tsx';
+import type { BrushToolConfig } from '../editor/layout/Toolbar.tsx';
+import type { ExpandDirection } from '../editor/viewport/RegionContextMenu.tsx';
 import {
   saveSchematicSelection,
   loadSchematicSelection,
@@ -196,8 +209,20 @@ export default function EditorIsland() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isBakeOpen, setIsBakeOpen] = useState(false);
   const [isProjectsOpen, setIsProjectsOpen] = useState(false);
+  const [isShapesOpen, setIsShapesOpen] = useState(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [isMcpModalOpen, setIsMcpModalOpen] = useState(false);
+  const [ySliceEnabled, setYSliceEnabled] = useState(false);
+  const [ySliceMin, setYSliceMin] = useState(-64);
+  const [ySliceMax, setYSliceMax] = useState(320);
+  const [symmetryMode, setSymmetryMode] = useState<'off' | 'x' | 'z' | 'xz'>('off');
+  const [brushConfig, setBrushConfig] = useState<BrushToolConfig>({
+    radius: 2,
+    shape: 'sphere',
+    pattern: '',
+    replaceAirOnly: false,
+  });
+  const [activeBlockId, setActiveBlockId] = useState('minecraft:stone');
   const [mcpLiveSyncEnabled, setMcpLiveSyncEnabled] = useState(true);
   const [cloudMcpLogs, setCloudMcpLogs] = useState<
     Array<{ id: string; tool: string; revision: number; changedCells: number; summary: string; createdAt: string }>
@@ -2272,51 +2297,242 @@ export default function EditorIsland() {
     }
   }, [savedRegions, activeRegionId]);
 
-  const handleRegionFill = useCallback(
-    (blockId: string) => {
-      if (!regionBounds) return;
-      const block = toBlockStateId(blockId);
-      void runtime.store.execute({
-        type: 'region:fill',
-        bounds: regionBounds,
-        block,
+  const ySliceRange = useMemo(
+    () => (ySliceEnabled ? { minY: ySliceMin, maxY: ySliceMax } : null),
+    [ySliceEnabled, ySliceMin, ySliceMax]
+  );
+
+  const symmetryPivot = useMemo<Vec3i>(() => {
+    if (selectedVoxel) {
+      return [selectedVoxel.position[0], selectedVoxel.position[1], selectedVoxel.position[2]];
+    }
+    if (regionBounds) {
+      return [
+        Math.floor((regionBounds.min[0] + regionBounds.maxExclusive[0]) / 2),
+        regionBounds.min[1],
+        Math.floor((regionBounds.min[2] + regionBounds.maxExclusive[2]) / 2),
+      ];
+    }
+    return [0, 64, 0];
+  }, [selectedVoxel, regionBounds]);
+
+  const handleToggleYSlice = useCallback(() => {
+    setYSliceEnabled((prev) => !prev);
+  }, []);
+
+  const handleChangeYSlice = useCallback((minY: number, maxY: number) => {
+    setYSliceMin(minY);
+    setYSliceMax(maxY);
+  }, []);
+
+  const handleCycleSymmetry = useCallback(() => {
+    setSymmetryMode((prev) => {
+      switch (prev) {
+        case 'off':
+          return 'x';
+        case 'x':
+          return 'z';
+        case 'z':
+          return 'xz';
+        default:
+          return 'off';
+      }
+    });
+  }, []);
+
+  const expandSymmetryVoxels = useCallback(
+    (pos: Vec3i, blockStr: string): Array<{ pos: Vec3i; block: string }> => {
+      const baseState = parseVoxelBlockState(blockStr);
+      const out = new Map<string, { pos: Vec3i; block: string }>();
+      const pushPoint = (pt: Vec3i, mx: boolean, mz: boolean) => {
+        const key = `${pt[0]},${pt[1]},${pt[2]}`;
+        if (out.has(key)) return;
+        let state = baseState;
+        if (mx) state = REGISTRY.transformMirror(state, 'x').result;
+        if (mz) state = REGISTRY.transformMirror(state, 'z').result;
+        out.set(key, { pos: pt, block: formatBlockStateString(state) });
+      };
+
+      pushPoint(pos, false, false);
+      if (symmetryMode !== 'off') {
+        const [x, y, z] = pos;
+        const [px, , pz] = symmetryPivot;
+        if (symmetryMode === 'x' || symmetryMode === 'xz') {
+          pushPoint([2 * px - x, y, z], true, false);
+        }
+        if (symmetryMode === 'z' || symmetryMode === 'xz') {
+          pushPoint([x, y, 2 * pz - z], false, true);
+        }
+        if (symmetryMode === 'xz') {
+          pushPoint([2 * px - x, y, 2 * pz - z], true, true);
+        }
+      }
+      return Array.from(out.values());
+    },
+    [symmetryMode, symmetryPivot]
+  );
+
+  const handlePickBlock = useCallback((blockStateStr: string) => {
+    setActiveBlockId(blockStateStr);
+  }, []);
+
+  const handlePlaceVoxel = useCallback(
+    (pos: Vec3i, _faceNormal: Vec3i) => {
+      const voxels = expandSymmetryVoxels(pos, activeBlockId || 'minecraft:stone');
+      setVoxelBlocksBatch(runtime.store.session, voxels, {
+        placementId: selectedPlacementId ?? undefined,
       });
+    },
+    [expandSymmetryVoxels, activeBlockId, runtime, selectedPlacementId]
+  );
+
+  const handleBreakVoxel = useCallback(
+    (pos: Vec3i) => {
+      const voxels = expandSymmetryVoxels(pos, 'minecraft:air');
+      const project = runtime.store.getSnapshot().project;
+      const ordered =
+        project.overlapPolicy === 'bottom-wins'
+          ? project.placements
+          : [...project.placements].reverse();
+
+      const byPlacement = new Map<string, Array<{ pos: Vec3i; block: string }>>();
+      for (const v of voxels) {
+        for (const p of ordered) {
+          if (!p.visible || p.locked) continue;
+          const pb = placementWorldBounds(p);
+          if (
+            v.pos[0] >= pb.min[0] &&
+            v.pos[0] < pb.maxExclusive[0] &&
+            v.pos[1] >= pb.min[1] &&
+            v.pos[1] < pb.maxExclusive[1] &&
+            v.pos[2] >= pb.min[2] &&
+            v.pos[2] < pb.maxExclusive[2]
+          ) {
+            try {
+              const local = worldBlockToLocal(p, v.pos);
+              if (
+                local[0] >= p.volume.bounds.min[0] &&
+                local[0] < p.volume.bounds.maxExclusive[0] &&
+                local[1] >= p.volume.bounds.min[1] &&
+                local[1] < p.volume.bounds.maxExclusive[1] &&
+                local[2] >= p.volume.bounds.min[2] &&
+                local[2] < p.volume.bounds.maxExclusive[2]
+              ) {
+                const list = byPlacement.get(p.id) ?? [];
+                list.push(v);
+                byPlacement.set(p.id, list);
+                break;
+              }
+            } catch {
+              // Off-grid placement
+            }
+          }
+        }
+      }
+
+      for (const [placementId, list] of byPlacement.entries()) {
+        setVoxelBlocksBatch(runtime.store.session, list, { placementId });
+      }
+    },
+    [expandSymmetryVoxels, runtime]
+  );
+
+  const handleBrushStroke = useCallback(
+    (center: Vec3i) => {
+      const pat = brushConfig.pattern?.trim();
+      applyBrushStroke(runtime.store.session, {
+        center,
+        radius: brushConfig.radius,
+        shape: brushConfig.shape,
+        ...(pat
+          ? isWeightedPatternInput(pat)
+            ? { pattern: pat }
+            : { block: pat }
+          : { block: activeBlockId || 'minecraft:stone' }),
+        replaceAirOnly: brushConfig.replaceAirOnly,
+        symmetry:
+          symmetryMode !== 'off'
+            ? { axis: symmetryMode, pivot: symmetryPivot }
+            : undefined,
+      });
+    },
+    [brushConfig, activeBlockId, symmetryMode, symmetryPivot, runtime]
+  );
+
+  const handleRegionFill = useCallback(
+    (blockOrPattern: string) => {
+      if (!regionBounds) return;
+      const trimmed = blockOrPattern.trim() || 'minecraft:stone';
+      if (isWeightedPatternInput(trimmed)) {
+        void runtime.store.execute({
+          type: 'region:fill',
+          bounds: regionBounds,
+          pattern: trimmed,
+        });
+      } else {
+        void runtime.store.execute({
+          type: 'region:fill',
+          bounds: regionBounds,
+          block: toBlockStateId(trimmed),
+        });
+      }
     },
     [regionBounds, runtime]
   );
 
   const handleRegionReplace = useCallback(
-    (fromId: string, toId: string) => {
+    (fromId: string, toIdOrPattern: string) => {
       if (!regionBounds) return;
       const parsedFrom = toBlockStateId(fromId);
-      const replacement = toBlockStateId(toId);
       const hasProps = Object.keys(parsedFrom.props).length > 0;
       const matcher = hasProps
         ? { mode: 'exact' as const, blockId: parsedFrom.id, properties: parsedFrom.props }
         : { mode: 'block-id-only' as const, blockId: parsedFrom.id };
-      void runtime.store.execute({
-        type: 'region:replace',
-        bounds: regionBounds,
-        matcher,
-        replacement,
-        preserveProperties: false,
-      });
+      const trimmedTo = toIdOrPattern.trim() || 'minecraft:air';
+      if (isWeightedPatternInput(trimmedTo)) {
+        void runtime.store.execute({
+          type: 'region:replace',
+          bounds: regionBounds,
+          matcher,
+          pattern: trimmedTo,
+          preserveProperties: false,
+        });
+      } else {
+        void runtime.store.execute({
+          type: 'region:replace',
+          bounds: regionBounds,
+          matcher,
+          replacement: toBlockStateId(trimmedTo),
+          preserveProperties: false,
+        });
+      }
     },
     [regionBounds, runtime]
   );
 
   const handleRegionWalls = useCallback(
-    (blockId: string) => {
+    (blockOrPattern: string) => {
       if (!regionBounds) return;
-      const wallBlock = toBlockStateId(blockId);
-      void runtime.store.execute({
-        type: 'region:walls',
-        bounds: regionBounds,
-        wallBlock,
-        fillInterior: null,
-        includeTop: true,
-        includeBottom: true,
-      });
+      const trimmed = blockOrPattern.trim() || 'minecraft:stone';
+      if (isWeightedPatternInput(trimmed)) {
+        void runtime.store.execute({
+          type: 'region:walls',
+          bounds: regionBounds,
+          pattern: trimmed,
+          fillInterior: null,
+          includeTop: true,
+          includeBottom: true,
+        });
+      } else {
+        void runtime.store.execute({
+          type: 'region:walls',
+          bounds: regionBounds,
+          wallBlock: toBlockStateId(trimmed),
+          fillInterior: null,
+          includeTop: true,
+          includeBottom: true,
+        });
+      }
     },
     [regionBounds, runtime]
   );
@@ -2329,6 +2545,98 @@ export default function EditorIsland() {
       shellThickness: 1,
     });
   }, [regionBounds, runtime]);
+
+  const handleRegionStack = useCallback(
+    (count: number, offset: Vec3i) => {
+      if (!regionBounds || count < 1) return;
+      const inspection = inspectRegionVoxels(runtime.store.session, regionBounds, {
+        maxBlocks: 250000,
+      });
+      if (inspection.blocks.length === 0) return;
+
+      const shiftedVoxels: Array<{ pos: Vec3i; block: string }> = [];
+      for (let step = 1; step <= count; step++) {
+        const dx = offset[0] * step;
+        const dy = offset[1] * step;
+        const dz = offset[2] * step;
+        for (const b of inspection.blocks) {
+          shiftedVoxels.push({
+            pos: [b.pos[0] + dx, b.pos[1] + dy, b.pos[2] + dz],
+            block: b.block,
+          });
+        }
+      }
+
+      setVoxelBlocksBatch(runtime.store.session, shiftedVoxels, {
+        placementId: selectedPlacementId ?? undefined,
+      });
+    },
+    [regionBounds, runtime, selectedPlacementId]
+  );
+
+  const updateActiveRegionBounds = useCallback(
+    (nextBounds: Bounds3i, undoLabel: string) => {
+      const prevSnap = cloneRegionSnapshot(regionStateRef.current);
+      const nextP1: Vec3i = [...nextBounds.min] as Vec3i;
+      const nextP2: Vec3i = [
+        nextBounds.maxExclusive[0] - 1,
+        nextBounds.maxExclusive[1] - 1,
+        nextBounds.maxExclusive[2] - 1,
+      ];
+      const nextSaved = prevSnap.savedRegions.map((reg) =>
+        reg.id === prevSnap.activeRegionId
+          ? { ...reg, pos1: nextP1, pos2: nextP2, bounds: nextBounds }
+          : reg
+      );
+      const nextSnap: RegionUndoSnapshot = {
+        savedRegions: nextSaved,
+        activeRegionId: prevSnap.activeRegionId,
+        regionBounds: nextBounds,
+        regionPos1: prevSnap.savedRegions.length > 0 ? null : nextP1,
+        regionPos2: prevSnap.savedRegions.length > 0 ? null : nextP2,
+      };
+      applyRegionSnapshot(nextSnap);
+      runtime.store.pushCustomUndo({
+        label: undoLabel,
+        undo: () => applyRegionSnapshot(prevSnap),
+        redo: () => applyRegionSnapshot(nextSnap),
+      });
+    },
+    [applyRegionSnapshot, runtime]
+  );
+
+  const handleRegionMove = useCallback(
+    (offset: Vec3i) => {
+      if (!regionBounds) return;
+      void runtime.store
+        .execute({
+          type: 'region:move',
+          sourceBounds: regionBounds,
+          offset,
+        })
+        .then((res) => {
+          if (res.ok) {
+            updateActiveRegionBounds(shiftSelectionBounds(regionBounds, offset), 'Move Region Bounds');
+          }
+        });
+    },
+    [regionBounds, runtime, updateActiveRegionBounds]
+  );
+
+  const handleRegionExpand = useCallback(
+    (direction: ExpandDirection, amount: number) => {
+      if (!regionBounds) return;
+      const nextBounds = expandSelectionBounds(regionBounds, direction, amount);
+      updateActiveRegionBounds(nextBounds, `Expand Region (${direction} ${amount})`);
+    },
+    [regionBounds, updateActiveRegionBounds]
+  );
+
+  const handleRegionChunkSnap = useCallback(() => {
+    if (!regionBounds) return;
+    const snapped = snapBoundsToChunks(regionBounds);
+    updateActiveRegionBounds(snapped, 'Snap Region to Chunks');
+  }, [regionBounds, updateActiveRegionBounds]);
 
   const handleRegionCopy = useCallback(() => {
     if (!regionBounds) return;
@@ -2423,6 +2731,62 @@ export default function EditorIsland() {
         syncClipboardEntries();
       });
   }, [runtime, syncClipboardEntries]);
+
+  const handleRotateClipboardEntry = useCallback(
+    (entryId: string) => {
+      void runtime.store
+        .execute({
+          type: 'clipboard:rotate',
+          entryId,
+          rotationY: 90,
+        })
+        .then((res) => {
+          if (res.ok) {
+            syncClipboardEntries();
+          }
+        });
+    },
+    [runtime, syncClipboardEntries]
+  );
+
+  const handleFlipClipboardEntry = useCallback(
+    (entryId: string, axis: 'x' | 'z') => {
+      void runtime.store
+        .execute({
+          type: 'clipboard:flip',
+          entryId,
+          axis,
+        })
+        .then((res) => {
+          if (res.ok) {
+            syncClipboardEntries();
+          }
+        });
+    },
+    [runtime, syncClipboardEntries]
+  );
+
+  // Tool shortcuts for Pencil (B), Brush (U), Eyedropper (P)
+  useEffect(() => {
+    const handleToolKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'b') {
+        runtime.store.setSelectedTool('pencil');
+      } else if (key === 'u') {
+        runtime.store.setSelectedTool('brush');
+      } else if (key === 'p') {
+        runtime.store.setSelectedTool('eyedropper');
+      }
+    };
+    window.addEventListener('keydown', handleToolKeyDown);
+    return () => window.removeEventListener('keydown', handleToolKeyDown);
+  }, [runtime]);
 
   const handleVoxelClick = useCallback(
     (hit: VoxelHit, event: React.MouseEvent) => {
@@ -2571,6 +2935,18 @@ export default function EditorIsland() {
         onSave={handleSave}
         onOpenProjects={handleOpenProjects}
         onOpenMcpHub={() => setIsMcpModalOpen(true)}
+        onOpenShapes={() => setIsShapesOpen(true)}
+        ySliceEnabled={ySliceEnabled}
+        ySliceMin={ySliceMin}
+        ySliceMax={ySliceMax}
+        onToggleYSlice={handleToggleYSlice}
+        onChangeYSlice={handleChangeYSlice}
+        symmetryMode={symmetryMode}
+        onCycleSymmetry={handleCycleSymmetry}
+        brushConfig={brushConfig}
+        onChangeBrushConfig={setBrushConfig}
+        activeBlockId={activeBlockId}
+        onChangeActiveBlockId={setActiveBlockId}
         mcpLiveSyncActive={Boolean(authUser && mcpLiveSyncEnabled)}
         isDirty={isDirty}
         isSaving={isSaving}
@@ -2643,12 +3019,26 @@ export default function EditorIsland() {
               onRegionReplace={handleRegionReplace}
               onRegionWalls={handleRegionWalls}
               onRegionHollow={handleRegionHollow}
+              onRegionStack={handleRegionStack}
+              onRegionMove={handleRegionMove}
+              onRegionExpand={handleRegionExpand}
+              onRegionChunkSnap={handleRegionChunkSnap}
               onRegionCopy={handleRegionCopy}
               onRegionCut={handleRegionCut}
               onRegionPaste={handleRegionPaste}
               onRegionDelete={handleRegionDelete}
+              onRotateClipboardEntry={handleRotateClipboardEntry}
+              onFlipClipboardEntry={handleFlipClipboardEntry}
               hasRegionClipboard={hasRegionClipboard}
-              defaultBlockId={selectedVoxel?.state?.id || 'minecraft:stone'}
+              defaultBlockId={activeBlockId || selectedVoxel?.state?.id || 'minecraft:stone'}
+              ySliceRange={ySliceRange}
+              symmetryMode={symmetryMode}
+              symmetryPivot={symmetryPivot}
+              brushConfig={brushConfig}
+              onPickBlock={handlePickBlock}
+              onPlaceVoxel={handlePlaceVoxel}
+              onBreakVoxel={handleBreakVoxel}
+              onBrushStroke={handleBrushStroke}
             />
           </div>
         }
@@ -2688,6 +3078,22 @@ export default function EditorIsland() {
           controller={runtime.bakeController}
           isOpen={isBakeOpen}
           onClose={() => setIsBakeOpen(false)}
+        />
+      )}
+
+      {isShapesOpen && (
+        <ShapeBuilderDialog
+          session={runtime.store.session}
+          isOpen={isShapesOpen}
+          onClose={() => setIsShapesOpen(false)}
+          defaultCenter={
+            selectedVoxel
+              ? [selectedVoxel.position[0], selectedVoxel.position[1], selectedVoxel.position[2]]
+              : regionBounds
+              ? [regionBounds.min[0], regionBounds.min[1], regionBounds.min[2]]
+              : [0, 64, 0]
+          }
+          defaultBlockId={activeBlockId || selectedVoxel?.state?.id || 'minecraft:stone_bricks'}
         />
       )}
 

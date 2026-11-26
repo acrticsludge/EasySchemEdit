@@ -6,12 +6,15 @@ import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import type { EditorSession, SessionChangeEvent, ClipboardEntry } from '@easyschemedit/operations';
 import type { AssetSource, TextureUvInfo } from '@easyschemedit/renderer';
-import { placementWorldBounds, type Bounds3i, type Vec3i } from '@easyschemedit/domain';
+import { formatBlockStateString, placementWorldBounds, type Bounds3i, type Vec3i } from '@easyschemedit/domain';
 import type { SavedRegion } from '../persistence/selection-storage.ts';
 
 import { ChunkSceneManager, expandChunkKeysWithFaceNeighbors, type ChunkSceneStats } from './chunk-mesh-builder.ts';
 import { ViewportCameraController, type CameraMode, type CameraPreset } from './camera-controller.ts';
 import { raycastVoxels, createProjectBlockLookup, type VoxelHit } from './voxel-raycast.ts';
+import { computeRulerMetrics, type RulerMetrics } from './ruler-utils.ts';
+
+export { computeRulerMetrics, type RulerMetrics };
 import {
   buildPlacementBoundsGroup,
   buildOriginMarkersGroup,
@@ -21,7 +24,7 @@ import {
   type GridBordersPrefs,
 } from './overlays-builder.ts';
 import { isRayHoveringRegion, intersectRayAABB } from './region-hit.ts';
-import { RegionContextMenu } from './RegionContextMenu.tsx';
+import { RegionContextMenu, type ExpandDirection } from './RegionContextMenu.tsx';
 import { ClipboardDrawer } from './ClipboardDrawer.tsx';
 import { getClipboardDimensions } from './clipboard-preview.ts';
 
@@ -223,12 +226,31 @@ export interface ViewportCanvasProps {
   onRegionReplace?: (fromId: string, toId: string) => void;
   onRegionWalls?: (blockId: string) => void;
   onRegionHollow?: () => void;
+  onRegionStack?: (count: number, offset: Vec3i) => void;
+  onRegionMove?: (offset: Vec3i) => void;
+  onRegionExpand?: (direction: ExpandDirection, amount: number) => void;
+  onRegionChunkSnap?: () => void;
   onRegionCopy?: () => void;
   onRegionCut?: () => void;
   onRegionPaste?: () => void;
   onRegionDelete?: () => void;
+  onRotateClipboardEntry?: (entryId: string) => void;
+  onFlipClipboardEntry?: (entryId: string, axis: 'x' | 'z') => void;
   hasRegionClipboard?: boolean;
   defaultBlockId?: string;
+  ySliceRange?: { minY: number; maxY: number } | null;
+  symmetryMode?: 'off' | 'x' | 'z' | 'xz';
+  symmetryPivot?: Vec3i | null;
+  brushConfig?: {
+    radius: number;
+    shape: 'sphere' | 'cylinder' | 'cube' | 'flatten' | 'smooth';
+    pattern?: string;
+    replaceAirOnly?: boolean;
+  };
+  onPickBlock?: (blockStateStr: string) => void;
+  onPlaceVoxel?: (pos: Vec3i, faceNormal: Vec3i) => void;
+  onBreakVoxel?: (pos: Vec3i) => void;
+  onBrushStroke?: (center: Vec3i) => void;
 }
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
@@ -273,12 +295,26 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onRegionReplace,
   onRegionWalls,
   onRegionHollow,
+  onRegionStack,
+  onRegionMove,
+  onRegionExpand,
+  onRegionChunkSnap,
   onRegionCopy,
   onRegionCut,
   onRegionPaste,
   onRegionDelete,
+  onRotateClipboardEntry,
+  onFlipClipboardEntry,
   hasRegionClipboard = false,
   defaultBlockId = 'minecraft:stone',
+  ySliceRange = null,
+  symmetryMode = 'off',
+  symmetryPivot = null,
+  brushConfig,
+  onPickBlock,
+  onPlaceVoxel,
+  onBreakVoxel,
+  onBrushStroke,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -306,11 +342,19 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onSelectPlacementRef.current = onSelectPlacement;
   const selectedToolRef = useRef(selectedTool);
   selectedToolRef.current = selectedTool;
+  const activeToolRef = useRef(activeTool);
+  activeToolRef.current = activeTool;
   const shiftKeyRef = useRef<boolean>(false);
   const [sessionRevision, setSessionRevision] = useState<number>(() => session.peekProject().revision);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [contextMenuBounds, setContextMenuBounds] = useState<Bounds3i | null>(null);
   const [isClipboardOpen, setIsClipboardOpen] = useState<boolean>(false);
+  const [rulerPointA, setRulerPointA] = useState<Vec3i | null>(null);
+  const [rulerPointB, setRulerPointB] = useState<Vec3i | null>(null);
+  const rulerPointARef = useRef<Vec3i | null>(null);
+  rulerPointARef.current = rulerPointA;
+  const rulerPointBRef = useRef<Vec3i | null>(null);
+  rulerPointBRef.current = rulerPointB;
 
   useEffect(() => {
     if (!regionBounds && (!savedRegions || savedRegions.length === 0)) {
@@ -333,6 +377,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const selectedVoxelHighlightRef = useRef<THREE.Group | null>(null);
   const pos1MarkerRef = useRef<THREE.Group | null>(null);
   const pos2MarkerRef = useRef<THREE.Group | null>(null);
+  const brushPreviewGroupRef = useRef<THREE.Group | null>(null);
+  const symmetryGroupRef = useRef<THREE.Group | null>(null);
+  const rulerGroupRef = useRef<THREE.Group | null>(null);
 
   // Prop refs for stable callbacks
   const activeSchematicIdRef = useRef<string | null>(activeSchematicId);
@@ -342,6 +389,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   regionPos1Ref.current = regionPos1;
   const regionPos2Ref = useRef<Vec3i | null>(regionPos2);
   regionPos2Ref.current = regionPos2;
+  const regionPickModeRef = useRef<'pos1' | 'pos2' | null>(regionPickMode);
+  regionPickModeRef.current = regionPickMode;
   const regionBoundsRef = useRef<Bounds3i | null>(regionBounds);
   regionBoundsRef.current = regionBounds;
   const savedRegionsRef = useRef<SavedRegion[]>(savedRegions);
@@ -354,6 +403,22 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   activePasteEntryIdRef.current = activePasteEntryId;
   const onPasteAtTargetRef = useRef(onPasteAtTarget);
   onPasteAtTargetRef.current = onPasteAtTarget;
+  const ySliceRangeRef = useRef<{ minY: number; maxY: number } | null>(ySliceRange ?? null);
+  ySliceRangeRef.current = ySliceRange ?? null;
+  const symmetryModeRef = useRef<'off' | 'x' | 'z' | 'xz'>(symmetryMode);
+  symmetryModeRef.current = symmetryMode;
+  const symmetryPivotRef = useRef<Vec3i | null>(symmetryPivot ?? null);
+  symmetryPivotRef.current = symmetryPivot ?? null;
+  const brushConfigRef = useRef(brushConfig);
+  brushConfigRef.current = brushConfig;
+  const onPickBlockRef = useRef(onPickBlock);
+  onPickBlockRef.current = onPickBlock;
+  const onPlaceVoxelRef = useRef(onPlaceVoxel);
+  onPlaceVoxelRef.current = onPlaceVoxel;
+  const onBreakVoxelRef = useRef(onBreakVoxel);
+  onBreakVoxelRef.current = onBreakVoxel;
+  const onBrushStrokeRef = useRef(onBrushStroke);
+  onBrushStrokeRef.current = onBrushStroke;
 
   const cameraSaveTimeoutRef = useRef<number | null>(null);
   const lastSavedCameraJsonRef = useRef<string>('');
@@ -762,6 +827,271 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   }, [atlasTexture]);
 
+  // Sync Y-slice clipping range to GPU shader uniforms
+  useEffect(() => {
+    ySliceRangeRef.current = ySliceRange ?? null;
+    chunkManagerRef.current?.setYSliceRange(
+      ySliceRange ? ySliceRange.minY : null,
+      ySliceRange ? ySliceRange.maxY : null
+    );
+  }, [ySliceRange]);
+
+  // Sync brush wireframe preview around hovered voxel (and symmetry mirrors)
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+
+    if (brushPreviewGroupRef.current) {
+      disposeGroupResources(brushPreviewGroupRef.current);
+      scene.remove(brushPreviewGroupRef.current);
+      brushPreviewGroupRef.current = null;
+    }
+
+    const tool = selectedTool ?? activeTool;
+    if (tool !== 'brush' || !hoveredVoxel) return;
+
+    const radius = Math.max(0.5, brushConfig?.radius ?? 2);
+    const shape = brushConfig?.shape ?? 'sphere';
+    const [cx, cy, cz] = hoveredVoxel.position;
+
+    const centers: Array<{ pos: Vec3i; primary: boolean }> = [{ pos: [cx, cy, cz], primary: true }];
+    if (symmetryMode && symmetryMode !== 'off' && symmetryPivot) {
+      const [px, , pz] = symmetryPivot;
+      const seen = new Set<string>([`${cx},${cy},${cz}`]);
+      const pushMirror = (pos: Vec3i) => {
+        const key = `${pos[0]},${pos[1]},${pos[2]}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          centers.push({ pos, primary: false });
+        }
+      };
+      if (symmetryMode === 'x' || symmetryMode === 'xz') pushMirror([2 * px - cx, cy, cz]);
+      if (symmetryMode === 'z' || symmetryMode === 'xz') pushMirror([cx, cy, 2 * pz - cz]);
+      if (symmetryMode === 'xz') pushMirror([2 * px - cx, cy, 2 * pz - cz]);
+    }
+
+    let baseGeo: THREE.BufferGeometry;
+    let wireGeo: THREE.BufferGeometry;
+    if (shape === 'cube') {
+      const side = 2 * Math.floor(radius) + 1;
+      baseGeo = new THREE.BoxGeometry(side, side, side);
+      wireGeo = new THREE.EdgesGeometry(baseGeo);
+    } else if (shape === 'cylinder') {
+      const height = 2 * Math.ceil(radius) + 1;
+      baseGeo = new THREE.CylinderGeometry(radius + 0.5, radius + 0.5, height, 20, 1);
+      wireGeo = new THREE.WireframeGeometry(baseGeo);
+    } else if (shape === 'flatten') {
+      baseGeo = new THREE.CylinderGeometry(radius + 0.5, radius + 0.5, 1, 20, 1);
+      wireGeo = new THREE.WireframeGeometry(baseGeo);
+    } else {
+      baseGeo = new THREE.SphereGeometry(radius + 0.5, 16, 12);
+      wireGeo = new THREE.WireframeGeometry(baseGeo);
+    }
+    baseGeo.dispose();
+
+    const group = new THREE.Group();
+    group.name = 'brush-preview-overlay';
+    group.renderOrder = 998;
+
+    const primaryMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    const mirrorMat = new THREE.LineBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+
+    for (const c of centers) {
+      const lines = new THREE.LineSegments(wireGeo, c.primary ? primaryMat : mirrorMat);
+      lines.position.set(c.pos[0] + 0.5, c.pos[1] + 0.5, c.pos[2] + 0.5);
+      group.add(lines);
+    }
+
+    brushPreviewGroupRef.current = group;
+    scene.add(group);
+
+    return () => {
+      if (brushPreviewGroupRef.current && scene) {
+        disposeGroupResources(brushPreviewGroupRef.current);
+        scene.remove(brushPreviewGroupRef.current);
+        brushPreviewGroupRef.current = null;
+      }
+    };
+  }, [selectedTool, activeTool, hoveredVoxel, brushConfig, symmetryMode, symmetryPivot]);
+
+  // Sync symmetry plane guide & mirrored pencil cursor preview
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+
+    if (symmetryGroupRef.current) {
+      disposeGroupResources(symmetryGroupRef.current);
+      scene.remove(symmetryGroupRef.current);
+      symmetryGroupRef.current = null;
+    }
+
+    if (!symmetryMode || symmetryMode === 'off' || !symmetryPivot) return;
+
+    const [px, py, pz] = symmetryPivot;
+    const group = new THREE.Group();
+    group.name = 'symmetry-guide-overlay';
+    group.renderOrder = 996;
+
+    const linePoints: number[] = [];
+    const extent = 32;
+    if (symmetryMode === 'x' || symmetryMode === 'xz') {
+      const wx = px + 0.5;
+      linePoints.push(wx, py, pz + 0.5 - extent, wx, py, pz + 0.5 + extent);
+      linePoints.push(wx, py - 8, pz + 0.5, wx, py + 16, pz + 0.5);
+    }
+    if (symmetryMode === 'z' || symmetryMode === 'xz') {
+      const wz = pz + 0.5;
+      linePoints.push(px + 0.5 - extent, py, wz, px + 0.5 + extent, py, wz);
+      linePoints.push(px + 0.5, py - 8, wz, px + 0.5, py + 16, wz);
+    }
+
+    if (linePoints.length > 0) {
+      const axisGeo = new THREE.BufferGeometry();
+      axisGeo.setAttribute('position', new THREE.Float32BufferAttribute(linePoints, 3));
+      const axisMat = new THREE.LineBasicMaterial({
+        color: 0xc084fc,
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false,
+      });
+      group.add(new THREE.LineSegments(axisGeo, axisMat));
+    }
+
+    const tool = selectedTool ?? activeTool;
+    if (tool === 'pencil' && hoveredVoxel) {
+      const targetPos: Vec3i = hoveredVoxel.placementId
+        ? hoveredVoxel.adjacentPosition
+        : hoveredVoxel.position;
+      const [tx, ty, tz] = targetPos;
+      const seen = new Set<string>([`${tx},${ty},${tz}`]);
+      const mirrorPositions: Vec3i[] = [];
+      const pushMirror = (pos: Vec3i) => {
+        const key = `${pos[0]},${pos[1]},${pos[2]}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          mirrorPositions.push(pos);
+        }
+      };
+      if (symmetryMode === 'x' || symmetryMode === 'xz') pushMirror([2 * px - tx, ty, tz]);
+      if (symmetryMode === 'z' || symmetryMode === 'xz') pushMirror([tx, ty, 2 * pz - tz]);
+      if (symmetryMode === 'xz') pushMirror([2 * px - tx, ty, 2 * pz - tz]);
+
+      if (mirrorPositions.length > 0) {
+        const boxGeo = new THREE.BoxGeometry(1.008, 1.008, 1.008);
+        const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+        boxGeo.dispose();
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: 0xc084fc,
+          transparent: true,
+          opacity: 0.85,
+          depthWrite: false,
+        });
+        for (const mp of mirrorPositions) {
+          const seg = new THREE.LineSegments(edgesGeo, edgeMat);
+          seg.position.set(mp[0] + 0.5, mp[1] + 0.5, mp[2] + 0.5);
+          group.add(seg);
+        }
+      }
+    }
+
+    symmetryGroupRef.current = group;
+    scene.add(group);
+
+    return () => {
+      if (symmetryGroupRef.current && scene) {
+        disposeGroupResources(symmetryGroupRef.current);
+        scene.remove(symmetryGroupRef.current);
+        symmetryGroupRef.current = null;
+      }
+    };
+  }, [symmetryMode, symmetryPivot, selectedTool, activeTool, hoveredVoxel]);
+
+  // Sync 3D ruler line and corner markers
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+
+    if (rulerGroupRef.current) {
+      disposeGroupResources(rulerGroupRef.current);
+      scene.remove(rulerGroupRef.current);
+      rulerGroupRef.current = null;
+    }
+
+    const tool = selectedTool ?? activeTool;
+    if (tool !== 'ruler' || !rulerPointA) return;
+
+    const group = new THREE.Group();
+    group.name = 'ruler-overlay';
+    group.renderOrder = 999;
+
+    const markerA = createCornerMarkerGroup('ruler-marker-a', 0x00ffff, 0x00ffff);
+    markerA.position.set(rulerPointA[0] + 0.5, rulerPointA[1] + 0.5, rulerPointA[2] + 0.5);
+    markerA.visible = true;
+    group.add(markerA);
+
+    const endPoint = rulerPointB ?? hoveredVoxel?.position ?? null;
+    if (endPoint) {
+      const markerB = createCornerMarkerGroup('ruler-marker-b', 0x22d3ee, 0x67e8f9);
+      markerB.position.set(endPoint[0] + 0.5, endPoint[1] + 0.5, endPoint[2] + 0.5);
+      markerB.visible = true;
+      group.add(markerB);
+
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(rulerPointA[0] + 0.5, rulerPointA[1] + 0.5, rulerPointA[2] + 0.5),
+        new THREE.Vector3(endPoint[0] + 0.5, endPoint[1] + 0.5, endPoint[2] + 0.5),
+      ]);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: 0x00ffff,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(lineGeo, lineMat);
+      line.renderOrder = 999;
+      group.add(line);
+    }
+
+    rulerGroupRef.current = group;
+    scene.add(group);
+
+    return () => {
+      if (rulerGroupRef.current && scene) {
+        disposeGroupResources(rulerGroupRef.current);
+        scene.remove(rulerGroupRef.current);
+        rulerGroupRef.current = null;
+      }
+    };
+  }, [selectedTool, activeTool, rulerPointA, rulerPointB, hoveredVoxel]);
+
+  // Clear ruler points on Escape key
+  useEffect(() => {
+    const tool = selectedTool ?? activeTool;
+    if (tool !== 'ruler' || !rulerPointA) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const target = e.target as HTMLElement | null;
+        const tagName = target?.tagName?.toUpperCase();
+        if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') return;
+        e.preventDefault();
+        setRulerPointA(null);
+        setRulerPointB(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedTool, activeTool, rulerPointA]);
+
   // Separate useEffects for prop updates without recreating WebGL context
   useEffect(() => {
     chunkManagerRef.current?.setBlockGrid(gridPrefs.blockBorders);
@@ -1130,6 +1460,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const chunkManager = new ChunkSceneManager();
     chunkManager.setBlockGrid(gridPrefsRef.current.blockBorders);
     (chunkManager as any).setChunkGrid?.(gridPrefsRef.current.chunkBorders);
+    chunkManager.setYSliceRange(
+      ySliceRangeRef.current ? ySliceRangeRef.current.minY : null,
+      ySliceRangeRef.current ? ySliceRangeRef.current.maxY : null
+    );
     chunkManagerRef.current = chunkManager;
     scene.add(chunkManager.rootGroup);
 
@@ -1906,6 +2240,21 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         scene.remove(pos2MarkerRef.current);
         pos2MarkerRef.current = null;
       }
+      if (brushPreviewGroupRef.current) {
+        disposeGroupResources(brushPreviewGroupRef.current);
+        scene.remove(brushPreviewGroupRef.current);
+        brushPreviewGroupRef.current = null;
+      }
+      if (symmetryGroupRef.current) {
+        disposeGroupResources(symmetryGroupRef.current);
+        scene.remove(symmetryGroupRef.current);
+        symmetryGroupRef.current = null;
+      }
+      if (rulerGroupRef.current) {
+        disposeGroupResources(rulerGroupRef.current);
+        scene.remove(rulerGroupRef.current);
+        rulerGroupRef.current = null;
+      }
 
       chunkManager.dispose();
       renderer.dispose();
@@ -1998,16 +2347,19 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         }
       }
 
+      const activeSlice = ySliceRangeRef.current;
+      const fallbackPlaneY = activeSlice ? activeSlice.minY : 0;
+
       if (!hitAny) {
         if (Math.abs(rayDir[1]) > 1e-5) {
-          const t = -rayOrigin[1] / rayDir[1];
+          const t = (fallbackPlaneY - rayOrigin[1]) / rayDir[1];
           if (t > 0 && t <= 512) {
             const gx = Math.floor(rayOrigin[0] + rayDir[0] * t);
             const gz = Math.floor(rayOrigin[2] + rayDir[2] * t);
             return {
-              position: [gx, 0, gz],
+              position: [gx, fallbackPlaneY, gz],
               normal: [0, 1, 0],
-              adjacentPosition: [gx, 0, gz],
+              adjacentPosition: [gx, fallbackPlaneY, gz],
               distance: t,
               state: { id: 'minecraft:air', props: {} } as any,
               placementId: null,
@@ -2017,7 +2369,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         return null;
       }
 
-      const blockLookup = createProjectBlockLookup(project);
+      const baseLookup = createProjectBlockLookup(project);
+      const blockLookup = activeSlice
+        ? (bx: number, by: number, bz: number) => {
+            if (by < activeSlice.minY || by > activeSlice.maxY) return null;
+            return baseLookup(bx, by, bz);
+          }
+        : baseLookup;
       const advanceDist = Math.max(0, minHitT - 1);
       const clippedOrigin: [number, number, number] = [
         rayOrigin[0] + rayDir[0] * advanceDist,
@@ -2033,14 +2391,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       }
 
       if (Math.abs(rayDir[1]) > 1e-5) {
-        const t = -rayOrigin[1] / rayDir[1];
+        const t = (fallbackPlaneY - rayOrigin[1]) / rayDir[1];
         if (t > 0 && t <= 512) {
           const gx = Math.floor(rayOrigin[0] + rayDir[0] * t);
           const gz = Math.floor(rayOrigin[2] + rayDir[2] * t);
           return {
-            position: [gx, 0, gz],
+            position: [gx, fallbackPlaneY, gz],
             normal: [0, 1, 0],
-            adjacentPosition: [gx, 0, gz],
+            adjacentPosition: [gx, fallbackPlaneY, gz],
             distance: t,
             state: { id: 'minecraft:air', props: {} } as any,
             placementId: null,
@@ -2186,11 +2544,38 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       // Ignored if pointer was not captured
     }
 
+    if (e.button === 1) {
+      const dist = Math.hypot(
+        e.clientX - pointerDownPosRef.current.x,
+        e.clientY - pointerDownPosRef.current.y
+      );
+      if (dist <= 5) {
+        const hit = performRaycast(e.clientX, e.clientY);
+        if (hit && hit.placementId !== null) {
+          onPickBlockRef.current?.(formatBlockStateString(hit.state));
+        }
+      }
+      return;
+    }
+
     if (e.button === 2) {
       const dist = Math.hypot(
         e.clientX - pointerDownPosRef.current.x,
         e.clientY - pointerDownPosRef.current.y
       );
+      const tool = selectedToolRef.current ?? activeToolRef.current;
+      if (
+        tool === 'pencil' &&
+        !regionPickModeRef.current &&
+        !activePasteEntryIdRef.current &&
+        dist <= 5
+      ) {
+        const hit = performRaycast(e.clientX, e.clientY);
+        if (hit && hit.placementId !== null) {
+          onBreakVoxelRef.current?.(hit.position);
+        }
+        return;
+      }
       const regions = savedRegionsRef.current;
       const activeId = activeRegionIdRef.current;
       const currentBounds = regionBoundsRef.current;
@@ -2322,6 +2707,46 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       onPasteAtTargetRef.current?.(pasteTarget, activePasteEntryIdRef.current);
       return;
     }
+
+    if (!regionPickModeRef.current) {
+      const tool = selectedToolRef.current ?? activeToolRef.current;
+      if (tool === 'eyedropper' || tool === 'picker') {
+        if (hit && hit.placementId !== null) {
+          onPickBlockRef.current?.(formatBlockStateString(hit.state));
+        }
+        return;
+      }
+      if (tool === 'pencil') {
+        if (e.altKey) {
+          if (hit && hit.placementId !== null) {
+            onBreakVoxelRef.current?.(hit.position);
+          }
+        } else if (hit) {
+          const placePos: Vec3i = hit.placementId ? hit.adjacentPosition : hit.position;
+          onPlaceVoxelRef.current?.(placePos, hit.normal);
+        }
+        return;
+      }
+      if (tool === 'brush') {
+        if (hit) {
+          onBrushStrokeRef.current?.(hit.position);
+        }
+        return;
+      }
+      if (tool === 'ruler') {
+        if (hit) {
+          const pt = hit.position;
+          if (!rulerPointARef.current || rulerPointBRef.current) {
+            setRulerPointA(pt);
+            setRulerPointB(null);
+          } else {
+            setRulerPointB(pt);
+          }
+        }
+        return;
+      }
+    }
+
     if (hit) {
       onVoxelClick?.(hit, e);
     } else {
@@ -2893,6 +3318,87 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
       )}
 
+      {/* Top-Center Compact HUD Pill for Ruler Tool */}
+      {(selectedTool ?? activeTool) === 'ruler' && !regionPickMode && !activePasteEntryId && (() => {
+        const endPoint = rulerPointB ?? hoveredVoxel?.position ?? null;
+        const metrics = rulerPointA && endPoint ? computeRulerMetrics(rulerPointA, endPoint) : null;
+        return (
+          <div
+            style={{
+              position: 'absolute',
+              top: '16px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 24,
+              pointerEvents: 'auto',
+              backgroundColor: 'color-mix(in srgb, var(--ink-850) 93%, transparent)',
+              backdropFilter: 'blur(8px)',
+              border: '1px solid #00ffff',
+              borderRadius: '999px',
+              padding: '6px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              boxShadow: '0 4px 18px rgba(0, 255, 255, 0.22)',
+              color: 'var(--text)',
+              fontSize: '12px',
+              fontFamily: 'monospace',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <span
+              style={{
+                display: 'inline-block',
+                width: '8px',
+                height: '8px',
+                borderRadius: '50%',
+                backgroundColor: '#00ffff',
+                boxShadow: '0 0 6px #00ffff',
+              }}
+            />
+            {!rulerPointA ? (
+              <span>Ruler: Click Point A to measure</span>
+            ) : metrics ? (
+              <span>
+                ΔX: <strong>{metrics.dx}</strong>, ΔY: <strong>{metrics.dy}</strong>, ΔZ:{' '}
+                <strong>{metrics.dz}</strong> · Dist:{' '}
+                <strong style={{ color: '#67e8f9' }}>{metrics.distance.toFixed(2)}</strong> · Chunks:{' '}
+                <strong>
+                  {metrics.chunkWidth}×{metrics.chunkDepth}
+                </strong>
+                {!rulerPointB && (
+                  <span style={{ color: 'var(--text-faint)' }}> (click Point B)</span>
+                )}
+              </span>
+            ) : (
+              <span>
+                Point A: [{rulerPointA.join(', ')}] — hover or click Point B
+              </span>
+            )}
+            {rulerPointA && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRulerPointA(null);
+                  setRulerPointB(null);
+                }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--text-faint)',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                  padding: '0 2px',
+                }}
+                title="Clear ruler (Esc)"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Floating Vertical Island for Selected Block Tools */}
       {(selectedVoxelPosition || regionPickMode || regionBounds) && (
         <div
@@ -3156,6 +3662,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           onReplace={(fromId, toId) => onRegionReplace?.(fromId, toId)}
           onWalls={(blockId) => onRegionWalls?.(blockId)}
           onHollow={() => onRegionHollow?.()}
+          onStack={onRegionStack}
+          onMoveRegion={onRegionMove}
+          onExpandRegion={onRegionExpand}
+          onChunkSnapRegion={onRegionChunkSnap}
           onCopy={() => onRegionCopy?.()}
           onCut={() => onRegionCut?.()}
           onPaste={() => onRegionPaste?.()}
@@ -3195,6 +3705,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           onSelectPasteEntry?.(activePasteEntryId === entryId ? null : entryId);
         }}
         onDeleteEntry={(entryId) => onDeleteClipboardEntry?.(entryId)}
+        onRotateEntry={onRotateClipboardEntry}
+        onFlipEntry={onFlipClipboardEntry}
         onClearAll={() => onClearClipboard?.()}
       />
 

@@ -2,7 +2,10 @@
 // Compact dark S&box-styled right-click context menu for selected Pos1..Pos2 regions.
 
 import React, { useState, useEffect, useRef } from 'react';
-import type { Bounds3i } from '@easyschemedit/domain';
+import type { Bounds3i, Vec3i } from '@easyschemedit/domain';
+
+export type StackDirection = 'N' | 'S' | 'E' | 'W' | 'U' | 'D';
+export type ExpandDirection = 'north' | 'south' | 'east' | 'west' | 'up' | 'down' | 'all';
 
 export interface RegionContextMenuProps {
   x: number;
@@ -17,6 +20,10 @@ export interface RegionContextMenuProps {
   onReplace: (fromId: string, toId: string) => void;
   onWalls: (blockId: string) => void;
   onHollow: () => void;
+  onStack?: (count: number, offset: Vec3i) => void;
+  onMoveRegion?: (offset: Vec3i) => void;
+  onExpandRegion?: (direction: ExpandDirection, amount: number) => void;
+  onChunkSnapRegion?: () => void;
   onCopy: () => void;
   onCut: () => void;
   onPaste: () => void;
@@ -26,7 +33,7 @@ export interface RegionContextMenuProps {
   onClose: () => void;
 }
 
-type InlineMode = 'none' | 'fill' | 'replace' | 'walls';
+type InlineMode = 'none' | 'fill' | 'replace' | 'walls' | 'stack' | 'move' | 'expand';
 
 export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
   x,
@@ -41,6 +48,10 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
   onReplace,
   onWalls,
   onHollow,
+  onStack,
+  onMoveRegion,
+  onExpandRegion,
+  onChunkSnapRegion,
   onCopy,
   onCut,
   onPaste,
@@ -56,6 +67,13 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
   const [replaceFromBlock, setReplaceFromBlock] = useState<string>('minecraft:stone');
   const [replaceToBlock, setReplaceToBlock] = useState<string>(defaultBlockId || 'minecraft:cobblestone');
   const [wallsBlock, setWallsBlock] = useState<string>(defaultBlockId);
+  const [stackCount, setStackCount] = useState<number>(1);
+  const [stackDir, setStackDir] = useState<StackDirection>('U');
+  const [moveDx, setMoveDx] = useState<number>(0);
+  const [moveDy, setMoveDy] = useState<number>(1);
+  const [moveDz, setMoveDz] = useState<number>(0);
+  const [expandDir, setExpandDir] = useState<ExpandDirection>('up');
+  const [expandAmount, setExpandAmount] = useState<number>(1);
 
   // Close on Escape or click outside
   useEffect(() => {
@@ -88,10 +106,33 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
 
   // Clamping to stay inside the viewport container
   const hasMultiple = regionCount > 1 && !!onDeselectAll;
-  const estimatedMenuWidth = 260;
-  const estimatedMenuHeight = inlineMode === 'none' ? (hasMultiple ? 395 : 360) : 420;
+  const estimatedMenuWidth = 276;
+  const extraRows =
+    (onStack ? 1 : 0) +
+    (onMoveRegion ? 1 : 0) +
+    (onExpandRegion ? 1 : 0) +
+    (onChunkSnapRegion ? 1 : 0);
+  const estimatedMenuHeight =
+    inlineMode === 'none' ? (hasMultiple ? 395 : 360) + extraRows * 28 : 440 + extraRows * 28;
   const clampedX = Math.max(8, Math.min(x, containerWidth - estimatedMenuWidth - 8));
-  const clampedY = Math.max(8, Math.min(y, containerHeight - estimatedMenuHeight - 8));
+  const clampedY = Math.max(8, Math.min(y, Math.max(8, containerHeight - Math.min(estimatedMenuHeight, containerHeight - 16) - 8)));
+
+  const computeStackOffset = (dir: StackDirection): Vec3i => {
+    switch (dir) {
+      case 'N':
+        return [0, 0, -Math.max(1, dz)];
+      case 'S':
+        return [0, 0, Math.max(1, dz)];
+      case 'W':
+        return [-Math.max(1, dx), 0, 0];
+      case 'E':
+        return [Math.max(1, dx), 0, 0];
+      case 'U':
+        return [0, Math.max(1, dy), 0];
+      case 'D':
+        return [0, -Math.max(1, dy), 0];
+    }
+  };
 
   const handleApplyFill = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -115,6 +156,28 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
     onClose();
   };
 
+  const handleApplyStack = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!onStack) return;
+    const count = Math.max(1, Math.floor(stackCount || 1));
+    onStack(count, computeStackOffset(stackDir));
+    onClose();
+  };
+
+  const handleApplyMove = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!onMoveRegion) return;
+    onMoveRegion([Math.trunc(moveDx || 0), Math.trunc(moveDy || 0), Math.trunc(moveDz || 0)]);
+    onClose();
+  };
+
+  const handleApplyExpand = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!onExpandRegion) return;
+    onExpandRegion(expandDir, Math.trunc(expandAmount || 0));
+    onClose();
+  };
+
   return (
     <div
       ref={menuRef}
@@ -125,8 +188,10 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
         left: clampedX,
         top: clampedY,
         width: `${estimatedMenuWidth}px`,
-        backgroundColor: 'var(--ink-800)',
-        border: '1px solid var(--ink-800)',
+        maxHeight: `${Math.max(240, containerHeight - 16)}px`,
+        overflowY: 'auto',
+        backgroundColor: 'var(--ink-850)',
+        border: '1px solid var(--line-strong)',
         borderRadius: '8px',
         boxShadow: '0 10px 30px rgba(0, 0, 0, 0.7), 0 0 1px color-mix(in srgb, var(--text) 10%, transparent)',
         backdropFilter: 'blur(10px)',
@@ -143,7 +208,7 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
       <div
         style={{
           padding: '6px 12px 8px 12px',
-          borderBottom: '1px solid var(--ink-800)',
+          borderBottom: '1px solid var(--line-strong)',
           marginBottom: '4px',
         }}
       >
@@ -193,21 +258,13 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
         {inlineMode === 'fill' && (
           <form
             onSubmit={handleApplyFill}
-            style={{
-              padding: '6px 8px',
-              backgroundColor: 'var(--ink-800)',
-              borderRadius: '6px',
-              margin: '2px 0 4px 0',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-            }}
+            style={inlineFormStyle}
           >
             <div style={{ display: 'flex', gap: '6px' }}>
               <input
                 autoFocus
                 type="text"
-                placeholder="minecraft:stone"
+                placeholder="stone or 60% stone, 40% cobblestone"
                 value={fillBlock}
                 onChange={(e) => setFillBlock(e.target.value)}
                 style={inputStyle}
@@ -215,6 +272,9 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
               <button type="submit" style={applyBtnStyle}>
                 Apply
               </button>
+            </div>
+            <div style={{ fontSize: '9px', color: 'var(--text-faint)' }}>
+              Weighted patterns supported (e.g. 60% stone, 40% cobblestone)
             </div>
           </form>
         )}
@@ -245,15 +305,7 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
         {inlineMode === 'replace' && (
           <form
             onSubmit={handleApplyReplace}
-            style={{
-              padding: '6px 8px',
-              backgroundColor: 'var(--ink-800)',
-              borderRadius: '6px',
-              margin: '2px 0 4px 0',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '5px',
-            }}
+            style={inlineFormStyle}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               <span style={{ fontSize: '10px', color: 'var(--text-dim)', width: '32px' }}>From:</span>
@@ -269,7 +321,7 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
               <span style={{ fontSize: '10px', color: 'var(--text-dim)', width: '32px' }}>To:</span>
               <input
                 type="text"
-                placeholder="minecraft:dirt"
+                placeholder="60% stone, 40% cobblestone"
                 value={replaceToBlock}
                 onChange={(e) => setReplaceToBlock(e.target.value)}
                 style={inputStyle}
@@ -308,21 +360,13 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
         {inlineMode === 'walls' && (
           <form
             onSubmit={handleApplyWalls}
-            style={{
-              padding: '6px 8px',
-              backgroundColor: 'var(--ink-800)',
-              borderRadius: '6px',
-              margin: '2px 0 4px 0',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-            }}
+            style={inlineFormStyle}
           >
             <div style={{ display: 'flex', gap: '6px' }}>
               <input
                 autoFocus
                 type="text"
-                placeholder="minecraft:stone"
+                placeholder="stone or 60% stone, 40% cobblestone"
                 value={wallsBlock}
                 onChange={(e) => setWallsBlock(e.target.value)}
                 style={inputStyle}
@@ -330,6 +374,9 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
               <button type="submit" style={applyBtnStyle}>
                 Apply
               </button>
+            </div>
+            <div style={{ fontSize: '9px', color: 'var(--text-faint)' }}>
+              Weighted patterns supported (e.g. 60% stone, 40% cobblestone)
             </div>
           </form>
         )}
@@ -357,8 +404,207 @@ export const RegionContextMenu: React.FC<RegionContextMenuProps> = ({
         </button>
       </div>
 
+      {/* Stack Action */}
+      {onStack && (
+        <div style={{ padding: '0 4px' }}>
+          <button
+            type="button"
+            onClick={() => setInlineMode(inlineMode === 'stack' ? 'none' : 'stack')}
+            style={menuItemStyle}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--ink-800)')}
+            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 2 2 7l10 5 10-5-10-5z" />
+                <path d="m2 12 10 5 10-5" />
+                <path d="m2 17 10 5 10-5" />
+              </svg>
+              Stack...
+            </span>
+            <span style={{ fontSize: '10px', color: 'var(--text-faint)' }}>{inlineMode === 'stack' ? '▲' : '▶'}</span>
+          </button>
+
+          {inlineMode === 'stack' && (
+            <form onSubmit={handleApplyStack} style={inlineFormStyle}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ fontSize: '10px', color: 'var(--text-dim)', width: '36px' }}>Count:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={64}
+                  value={stackCount}
+                  onChange={(e) => setStackCount(Math.max(1, Number(e.target.value) || 1))}
+                  style={{ ...inputStyle, width: '60px', flex: 'none' }}
+                />
+                <div style={{ display: 'flex', gap: '2px', flex: 1 }}>
+                  {(['N', 'S', 'E', 'W', 'U', 'D'] as StackDirection[]).map((dir) => {
+                    const active = stackDir === dir;
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        onClick={() => setStackDir(dir)}
+                        style={{
+                          flex: 1,
+                          padding: '3px 0',
+                          fontSize: '10px',
+                          fontWeight: 600,
+                          border: '1px solid',
+                          borderColor: active ? 'var(--signal)' : 'var(--line-strong)',
+                          backgroundColor: active ? 'var(--signal-wash)' : 'var(--ink-900)',
+                          color: active ? 'var(--signal)' : 'var(--text-dim)',
+                          borderRadius: '3px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {dir}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                <span style={{ fontSize: '9px', color: 'var(--text-faint)', fontFamily: 'monospace' }}>
+                  step [{computeStackOffset(stackDir).join(', ')}]
+                </span>
+                <button type="submit" style={applyBtnStyle}>
+                  Stack
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* Move Region Action */}
+      {onMoveRegion && (
+        <div style={{ padding: '0 4px' }}>
+          <button
+            type="button"
+            onClick={() => setInlineMode(inlineMode === 'move' ? 'none' : 'move')}
+            style={menuItemStyle}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--ink-800)')}
+            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--signal)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M5 9l-3 3 3 3" />
+                <path d="M9 5l3-3 3 3" />
+                <path d="M15 19l-3 3-3-3" />
+                <path d="M19 9l3 3-3 3" />
+                <line x1="2" y1="12" x2="22" y2="12" />
+                <line x1="12" y1="2" x2="12" y2="22" />
+              </svg>
+              Move Region...
+            </span>
+            <span style={{ fontSize: '10px', color: 'var(--text-faint)' }}>{inlineMode === 'move' ? '▲' : '▶'}</span>
+          </button>
+
+          {inlineMode === 'move' && (
+            <form onSubmit={handleApplyMove} style={inlineFormStyle}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '4px' }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '9px', color: 'var(--text-dim)' }}>
+                  <span>dX</span>
+                  <input type="number" value={moveDx} onChange={(e) => setMoveDx(Number(e.target.value) || 0)} style={inputStyle} />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '9px', color: 'var(--text-dim)' }}>
+                  <span>dY</span>
+                  <input type="number" value={moveDy} onChange={(e) => setMoveDy(Number(e.target.value) || 0)} style={inputStyle} />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '9px', color: 'var(--text-dim)' }}>
+                  <span>dZ</span>
+                  <input type="number" value={moveDz} onChange={(e) => setMoveDz(Number(e.target.value) || 0)} style={inputStyle} />
+                </label>
+              </div>
+              <button type="submit" style={{ ...applyBtnStyle, width: '100%' }}>
+                Move Blocks
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* Expand Selection Action */}
+      {onExpandRegion && (
+        <div style={{ padding: '0 4px' }}>
+          <button
+            type="button"
+            onClick={() => setInlineMode(inlineMode === 'expand' ? 'none' : 'expand')}
+            style={menuItemStyle}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--ink-800)')}
+            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M15 3h6v6" />
+                <path d="M9 21H3v-6" />
+                <path d="m21 3-7 7" />
+                <path d="m3 21 7-7" />
+              </svg>
+              Expand Bounds...
+            </span>
+            <span style={{ fontSize: '10px', color: 'var(--text-faint)' }}>{inlineMode === 'expand' ? '▲' : '▶'}</span>
+          </button>
+
+          {inlineMode === 'expand' && (
+            <form onSubmit={handleApplyExpand} style={inlineFormStyle}>
+              <div style={{ display: 'flex', gap: '4px' }}>
+                <select
+                  value={expandDir}
+                  onChange={(e) => setExpandDir(e.target.value as ExpandDirection)}
+                  style={inputStyle}
+                >
+                  <option value="up">Up (+Y)</option>
+                  <option value="down">Down (-Y)</option>
+                  <option value="north">North (-Z)</option>
+                  <option value="south">South (+Z)</option>
+                  <option value="east">East (+X)</option>
+                  <option value="west">West (-X)</option>
+                  <option value="all">All Faces</option>
+                </select>
+                <input
+                  type="number"
+                  value={expandAmount}
+                  onChange={(e) => setExpandAmount(Number(e.target.value) || 0)}
+                  style={{ ...inputStyle, width: '58px', flex: 'none' }}
+                  title="Amount (negative contracts)"
+                />
+                <button type="submit" style={applyBtnStyle}>
+                  Apply
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* Snap to Chunks */}
+      {onChunkSnapRegion && (
+        <div style={{ padding: '0 4px' }}>
+          <button
+            type="button"
+            onClick={() => {
+              onChunkSnapRegion();
+              onClose();
+            }}
+            style={menuItemStyle}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--ink-800)')}
+            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <path d="M9 3v18M15 3v18M3 9h18M3 15h18" />
+              </svg>
+              Snap to Chunks
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Divider */}
-      <div style={{ height: '1px', backgroundColor: 'var(--ink-800)', margin: '4px 0' }} />
+      <div style={{ height: '1px', backgroundColor: 'var(--line-strong)', margin: '4px 0' }} />
 
       {/* Copy */}
       <div style={{ padding: '0 4px' }}>
@@ -547,11 +793,23 @@ const menuItemStyle: React.CSSProperties = {
   outline: 'none',
 };
 
+const inlineFormStyle: React.CSSProperties = {
+  padding: '6px 8px',
+  backgroundColor: 'var(--ink-800)',
+  border: '1px solid var(--line-strong)',
+  borderRadius: '6px',
+  margin: '2px 0 4px 0',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '6px',
+};
+
 const inputStyle: React.CSSProperties = {
   flex: 1,
-  padding: '4px 8px',
+  minWidth: 0,
+  padding: '4px 6px',
   backgroundColor: 'var(--ink-900)',
-  border: '1px solid var(--ink-800)',
+  border: '1px solid var(--line-strong)',
   borderRadius: '4px',
   color: 'var(--text)',
   fontSize: '11px',
@@ -564,7 +822,7 @@ const applyBtnStyle: React.CSSProperties = {
   backgroundColor: 'var(--signal)',
   border: 'none',
   borderRadius: '4px',
-  color: 'var(--text)',
+  color: 'var(--ink-900)',
   fontSize: '11px',
   fontWeight: 600,
   cursor: 'pointer',

@@ -151,6 +151,9 @@ export class ChunkSceneManager {
   public readonly materials: Record<MeshPass, THREE.Material>;
   private blockGridUniform = { value: 0.0 };
   private chunkGridUniform = { value: 0 };
+  private ySliceEnabledUniform = { value: 0.0 };
+  private ySliceMinUniform = { value: -1024.0 };
+  private ySliceMaxUniform = { value: 1024.0 };
 
   // Key: `${placementId}:${chunkKey}:${pass}`
   private activeChunkSlots: Map<string, ChunkSlot> = new Map();
@@ -203,10 +206,13 @@ export class ChunkSceneManager {
     });
 
     const configureBlockGridMaterial = (mat: THREE.MeshBasicMaterial) => {
-      mat.customProgramCacheKey = () => 'block-chunk-grid-v1';
+      mat.customProgramCacheKey = () => 'block-chunk-grid-v2';
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uShowBlockGrid = this.blockGridUniform;
         shader.uniforms.uShowChunkGrid = this.chunkGridUniform;
+        shader.uniforms.uYSliceEnabled = this.ySliceEnabledUniform;
+        shader.uniforms.uYSliceMin = this.ySliceMinUniform;
+        shader.uniforms.uYSliceMax = this.ySliceMaxUniform;
         shader.vertexShader = shader.vertexShader.replace(
           'void main()',
           'varying vec3 vBlockPos;\nvarying vec3 vWorldPos;\nvoid main()'
@@ -217,11 +223,12 @@ export class ChunkSceneManager {
         );
         shader.fragmentShader = shader.fragmentShader.replace(
           'void main()',
-          'uniform float uShowBlockGrid;\nuniform float uShowChunkGrid;\nvarying vec3 vBlockPos;\nvarying vec3 vWorldPos;\nvoid main()'
+          'uniform float uShowBlockGrid;\nuniform float uShowChunkGrid;\nuniform float uYSliceEnabled;\nuniform float uYSliceMin;\nuniform float uYSliceMax;\nvarying vec3 vBlockPos;\nvarying vec3 vWorldPos;\nvoid main()'
         );
         shader.fragmentShader = shader.fragmentShader.replace(
           '#include <opaque_fragment>',
-          `#include <opaque_fragment>
+          `if (uYSliceEnabled > 0.5 && (vWorldPos.y < uYSliceMin - 0.001 || vWorldPos.y > uYSliceMax + 1.001)) discard;
+#include <opaque_fragment>
 if (uShowBlockGrid > 0.5) {
   vec3 f = fract(vBlockPos);
   vec3 d = min(f, 1.0 - f);
@@ -252,6 +259,7 @@ if (uShowChunkGrid > 0.5) {
     configureBlockGridMaterial(opaqueMat);
     configureBlockGridMaterial(cutoutMat);
     configureBlockGridMaterial(translucentMat);
+    configureBlockGridMaterial(emissiveMat);
 
     this.materials = {
       opaque: opaqueMat,
@@ -273,6 +281,22 @@ if (uShowChunkGrid > 0.5) {
    */
   public setChunkGrid(enabled: boolean): void {
     this.chunkGridUniform.value = enabled ? 1 : 0;
+  }
+
+  /**
+   * Sets the GPU Y-slice clipping range (inclusive world block Y [minY, maxY]).
+   * Pass (null, null) to disable Y-slice clipping.
+   */
+  public setYSliceRange(minY: number | null, maxY: number | null): void {
+    if (minY === null && maxY === null) {
+      this.ySliceEnabledUniform.value = 0.0;
+      this.ySliceMinUniform.value = -1024.0;
+      this.ySliceMaxUniform.value = 1024.0;
+      return;
+    }
+    this.ySliceEnabledUniform.value = 1.0;
+    this.ySliceMinUniform.value = minY ?? -1024.0;
+    this.ySliceMaxUniform.value = maxY ?? 1024.0;
   }
 
   /**

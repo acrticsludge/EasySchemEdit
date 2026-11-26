@@ -33,6 +33,10 @@ import {
   analyzeSchematicStructures,
   renderSchematicPng,
   selectStructureByQuery,
+  applyBrushStroke,
+  analyzeChunkBudgets,
+  expandSelectionBounds,
+  snapBoundsToChunks,
   type BlockStateMatcher,
   type ShapeGenerationSpec,
   type StructureGenerationSpec,
@@ -41,6 +45,10 @@ import {
   type ClipboardEntry,
   type SchematicVisualAnalysis,
   type DetectedStructure,
+  type BrushShape,
+  type BrushSymmetrySpec,
+  type ChunkBudgetLimits,
+  type SelectionExpandDirection,
 } from '@easyschemedit/operations';
 import { MoveStackEngine } from '../../../../packages/operations/src/move-stack.ts';
 import {
@@ -1357,6 +1365,97 @@ export async function executeCloudTool(
       return { ok: true, cleared: true, selectionState: nextState };
     }
 
+    case 'expand_selection': {
+      const userState = await getUserMcpState(sql, sessionUser.userId);
+      const currentBounds = userState?.selection_state?.bounds;
+      if (!currentBounds) {
+        return { ok: false, error: 'No active selection to expand' };
+      }
+      const direction = String(args.direction ?? '') as SelectionExpandDirection;
+      const validDirs: SelectionExpandDirection[] = ['north', 'south', 'east', 'west', 'up', 'down', 'all'];
+      if (!validDirs.includes(direction)) {
+        return { ok: false, error: `Invalid direction: ${direction}. Expected north|south|east|west|up|down|all` };
+      }
+      const amount = Number(args.amount);
+      if (!Number.isFinite(amount)) {
+        return { ok: false, error: 'amount must be a finite number' };
+      }
+      const nextRaw = expandSelectionBounds(currentBounds, direction, Math.trunc(amount));
+      const nextBounds: { min: [number, number, number]; maxExclusive: [number, number, number] } = {
+        min: [nextRaw.min[0], nextRaw.min[1], nextRaw.min[2]],
+        maxExclusive: [nextRaw.maxExclusive[0], nextRaw.maxExclusive[1], nextRaw.maxExclusive[2]],
+      };
+      const pos1: [number, number, number] = [nextBounds.min[0], nextBounds.min[1], nextBounds.min[2]];
+      const pos2: [number, number, number] = [
+        Math.max(nextBounds.min[0], nextBounds.maxExclusive[0] - 1),
+        Math.max(nextBounds.min[1], nextBounds.maxExclusive[1] - 1),
+        Math.max(nextBounds.min[2], nextBounds.maxExclusive[2] - 1),
+      ];
+      const activeId = userState!.selection_state!.activeRegionId;
+      const nextRegions = (userState!.selection_state!.savedRegions ?? []).map((r) =>
+        r.id === activeId ? { ...r, pos1, pos2, bounds: nextBounds } : r
+      );
+      const nextState: McpSelectionSyncState = {
+        ...userState!.selection_state!,
+        savedRegions: nextRegions,
+        bounds: nextBounds,
+        pos1,
+        pos2,
+        updatedAt: new Date().toISOString(),
+      };
+      await upsertUserMcpState(sql, sessionUser.userId, { selectionState: nextState });
+      return {
+        ok: true,
+        activeRegionId: activeId,
+        bounds: nextBounds,
+        pos1,
+        pos2,
+        savedRegions: nextRegions,
+        selectionState: nextState,
+      };
+    }
+
+    case 'snap_selection_to_chunks': {
+      const userState = await getUserMcpState(sql, sessionUser.userId);
+      const currentBounds = userState?.selection_state?.bounds;
+      if (!currentBounds) {
+        return { ok: false, error: 'No active selection to snap' };
+      }
+      const nextRaw = snapBoundsToChunks(currentBounds);
+      const nextBounds: { min: [number, number, number]; maxExclusive: [number, number, number] } = {
+        min: [nextRaw.min[0], nextRaw.min[1], nextRaw.min[2]],
+        maxExclusive: [nextRaw.maxExclusive[0], nextRaw.maxExclusive[1], nextRaw.maxExclusive[2]],
+      };
+      const pos1: [number, number, number] = [nextBounds.min[0], nextBounds.min[1], nextBounds.min[2]];
+      const pos2: [number, number, number] = [
+        Math.max(nextBounds.min[0], nextBounds.maxExclusive[0] - 1),
+        Math.max(nextBounds.min[1], nextBounds.maxExclusive[1] - 1),
+        Math.max(nextBounds.min[2], nextBounds.maxExclusive[2] - 1),
+      ];
+      const activeId = userState!.selection_state!.activeRegionId;
+      const nextRegions = (userState!.selection_state!.savedRegions ?? []).map((r) =>
+        r.id === activeId ? { ...r, pos1, pos2, bounds: nextBounds } : r
+      );
+      const nextState: McpSelectionSyncState = {
+        ...userState!.selection_state!,
+        savedRegions: nextRegions,
+        bounds: nextBounds,
+        pos1,
+        pos2,
+        updatedAt: new Date().toISOString(),
+      };
+      await upsertUserMcpState(sql, sessionUser.userId, { selectionState: nextState });
+      return {
+        ok: true,
+        activeRegionId: activeId,
+        bounds: nextBounds,
+        pos1,
+        pos2,
+        savedRegions: nextRegions,
+        selectionState: nextState,
+      };
+    }
+
     case 'select_placements': {
       const ctx = await loadTargetSchematicSession(env, sql, sessionUser, args);
       const pids = Array.isArray(args.placementIds) ? args.placementIds.map(String) : [];
@@ -1628,13 +1727,17 @@ export async function executeCloudTool(
       if (!bounds) {
         return { ok: false, error: 'No bounds or active selection provided for fill' };
       }
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
       const blockStr = String(args.blockType ?? args.block ?? args.state ?? 'minecraft:stone');
-      const block = parseVoxelBlockState(blockStr);
+      const block = pattern ? undefined : parseVoxelBlockState(blockStr);
       ensureDefaultPlacementIfNeeded(ctx.editorSession, bounds);
       const res = ctx.editorSession.execute({
         type: 'region:fill',
         bounds,
-        block,
+        ...(block ? { block } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         placementId: args.placementId ? String(args.placementId) : undefined,
       });
       if (!res.ok) return { ok: false, error: res.error.message };
@@ -1647,7 +1750,7 @@ export async function executeCloudTool(
         {
           toolName: 'fill_selection',
           changedCells: res.changed.cells,
-          summary: `Filled region with ${blockStr} (${res.changed.cells} cells)`,
+          summary: `Filled region with ${pattern ?? blockStr} (${res.changed.cells} cells)`,
           args,
         }
       );
@@ -1665,8 +1768,10 @@ export async function executeCloudTool(
         return { ok: false, error: 'No bounds or active selection provided for replace' };
       }
       const matcherStr = String(args.blockType ?? args.matcher ?? 'minecraft:stone');
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
       const repStr = String(args.replacementBlock ?? args.replacement ?? 'minecraft:air');
-      const replacement = parseVoxelBlockState(repStr);
+      const replacement = pattern ? undefined : parseVoxelBlockState(repStr);
       ensureDefaultPlacementIfNeeded(ctx.editorSession, bounds);
 
       let totalChanged = 0;
@@ -1677,7 +1782,9 @@ export async function executeCloudTool(
             type: 'region:replace',
             bounds,
             matcher,
-            replacement,
+            ...(replacement ? { replacement } : {}),
+            ...(pattern ? { pattern } : {}),
+            ...(seed !== undefined ? { seed } : {}),
             preserveProperties: Boolean(args.preserveProperties),
             placementId: args.placementId ? String(args.placementId) : undefined,
           });
@@ -1690,7 +1797,9 @@ export async function executeCloudTool(
           type: 'region:replace',
           bounds,
           matcher,
-          replacement,
+          ...(replacement ? { replacement } : {}),
+          ...(pattern ? { pattern } : {}),
+          ...(seed !== undefined ? { seed } : {}),
           preserveProperties: Boolean(args.preserveProperties),
           placementId: args.placementId ? String(args.placementId) : undefined,
         });
@@ -1698,10 +1807,11 @@ export async function executeCloudTool(
         totalChanged = res.changed.cells;
       }
 
+      const targetLabel = pattern ?? repStr;
       const summary =
         Array.isArray(args.matchers) && args.matchers.length > 0
-          ? `Replaced ${args.matchers.length} block types with ${repStr} (${totalChanged} cells)`
-          : `Replaced ${matcherStr} with ${repStr} (${totalChanged} cells)`;
+          ? `Replaced ${args.matchers.length} block types with ${targetLabel} (${totalChanged} cells)`
+          : `Replaced ${matcherStr} with ${targetLabel} (${totalChanged} cells)`;
 
       const saved = await saveTargetSchematicSession(
         env,
@@ -1729,8 +1839,10 @@ export async function executeCloudTool(
       if (!bounds) {
         return { ok: false, error: 'No bounds or active selection provided for walls' };
       }
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
       const wallBlockStr = String(args.blockType ?? args.wallBlock ?? 'minecraft:stone_bricks');
-      const wallBlock = parseVoxelBlockState(wallBlockStr);
+      const wallBlock = pattern ? undefined : parseVoxelBlockState(wallBlockStr);
       const fillInterior =
         args.fillInterior || args.replacementBlock
           ? parseVoxelBlockState(String(args.fillInterior ?? args.replacementBlock))
@@ -1739,7 +1851,9 @@ export async function executeCloudTool(
       const res = ctx.editorSession.execute({
         type: 'region:walls',
         bounds,
-        wallBlock,
+        ...(wallBlock ? { wallBlock } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         fillInterior,
         includeTop: args.includeTop !== false,
         includeBottom: args.includeBottom !== false,
@@ -1755,7 +1869,7 @@ export async function executeCloudTool(
         {
           toolName: 'walls_selection',
           changedCells: res.changed.cells,
-          summary: `Created walls with ${wallBlockStr} (${res.changed.cells} cells)`,
+          summary: `Created walls with ${pattern ?? wallBlockStr} (${res.changed.cells} cells)`,
           args,
         }
       );
@@ -2001,6 +2115,130 @@ export async function executeCloudTool(
         pasted: true,
         targetPosition: targetPos,
         changedCells: res.changed.cells,
+        revision: saved.revision,
+      };
+    }
+
+    case 'rotate_clipboard': {
+      const ctx = await loadTargetSchematicSession(env, sql, sessionUser, args);
+      const rot = Number(args.rotationY);
+      if (rot !== 90 && rot !== 180 && rot !== 270) {
+        return { ok: false, error: 'rotationY must be 90, 180, or 270' };
+      }
+      const res = ctx.editorSession.execute({
+        type: 'clipboard:rotate',
+        entryId: args.entryId ? String(args.entryId) : undefined,
+        rotationY: rot,
+      });
+      if (!res.ok) return { ok: false, error: res.error.message };
+      await upsertUserMcpState(sql, sessionUser.userId, {
+        activeProjectId: ctx.schematicRow.project_id,
+        activeSchematicId: ctx.schematicRow.id,
+        clipboardState: {
+          entries: serializeClipboardEntries(ctx.editorSession.getClipboardEntries()),
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      return {
+        ok: true,
+        rotated: true,
+        rotationY: rot,
+        entryId: args.entryId ? String(args.entryId) : undefined,
+        entryCount: ctx.editorSession.getClipboardEntries().length,
+      };
+    }
+
+    case 'flip_clipboard': {
+      const ctx = await loadTargetSchematicSession(env, sql, sessionUser, args);
+      const axis = String(args.axis ?? '').toLowerCase();
+      if (axis !== 'x' && axis !== 'z') {
+        return { ok: false, error: 'axis must be "x" or "z"' };
+      }
+      const res = ctx.editorSession.execute({
+        type: 'clipboard:flip',
+        entryId: args.entryId ? String(args.entryId) : undefined,
+        axis,
+      });
+      if (!res.ok) return { ok: false, error: res.error.message };
+      await upsertUserMcpState(sql, sessionUser.userId, {
+        activeProjectId: ctx.schematicRow.project_id,
+        activeSchematicId: ctx.schematicRow.id,
+        clipboardState: {
+          entries: serializeClipboardEntries(ctx.editorSession.getClipboardEntries()),
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      return {
+        ok: true,
+        flipped: true,
+        axis,
+        entryId: args.entryId ? String(args.entryId) : undefined,
+        entryCount: ctx.editorSession.getClipboardEntries().length,
+      };
+    }
+
+    case 'brush_stroke': {
+      const ctx = await loadTargetSchematicSession(env, sql, sessionUser, args);
+      if (!Array.isArray(args.center) || args.center.length !== 3) {
+        return { ok: false, error: 'center must be a [x, y, z] 3-tuple' };
+      }
+      const center: Vec3i = [Number(args.center[0]), Number(args.center[1]), Number(args.center[2])];
+      const radius = Number(args.radius);
+      if (!Number.isFinite(radius) || radius < 0) {
+        return { ok: false, error: 'radius must be a non-negative finite number' };
+      }
+      const shape = String(args.shape ?? '') as BrushShape;
+      const validShapes: BrushShape[] = ['sphere', 'cylinder', 'cube', 'flatten', 'smooth'];
+      if (!validShapes.includes(shape)) {
+        return { ok: false, error: `Invalid brush shape: ${shape}` };
+      }
+      const symmetryArg = args.symmetry as { axis?: string; pivot?: unknown } | undefined;
+      let symmetry: BrushSymmetrySpec | undefined;
+      if (symmetryArg && typeof symmetryArg === 'object') {
+        if (
+          (symmetryArg.axis === 'x' || symmetryArg.axis === 'z' || symmetryArg.axis === 'xz') &&
+          Array.isArray(symmetryArg.pivot) &&
+          symmetryArg.pivot.length === 3
+        ) {
+          symmetry = {
+            axis: symmetryArg.axis,
+            pivot: [Number(symmetryArg.pivot[0]), Number(symmetryArg.pivot[1]), Number(symmetryArg.pivot[2])],
+          };
+        } else {
+          return { ok: false, error: 'symmetry must have axis ("x"|"z"|"xz") and pivot [x,y,z]' };
+        }
+      }
+      const res = applyBrushStroke(ctx.editorSession, {
+        center,
+        radius,
+        shape,
+        block: typeof args.block === 'string' ? args.block : undefined,
+        pattern: typeof args.pattern === 'string' ? args.pattern : undefined,
+        replaceAirOnly: args.replaceAirOnly === true,
+        maskBlock: typeof args.maskBlock === 'string' ? args.maskBlock : undefined,
+        symmetry,
+        seed: typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined,
+      });
+      if (!res.ok) {
+        return { ok: false, error: 'Brush stroke failed' };
+      }
+      const saved = await saveTargetSchematicSession(
+        env,
+        sql,
+        sessionUser.userId,
+        ctx.schematicRow,
+        ctx.editorSession,
+        {
+          toolName: 'brush_stroke',
+          changedCells: res.changedCells,
+          summary: `Applied ${shape} brush stroke (r=${radius}) at [${center.join(',')}] (${res.changedCells} cells)`,
+          args,
+        }
+      );
+      return {
+        ok: true,
+        changedCells: res.changedCells,
+        affectedPositions: res.affectedPositions,
         revision: saved.revision,
       };
     }
@@ -2618,6 +2856,16 @@ export async function executeCloudTool(
 
     case 'get_diagnostics': {
       return { ok: true, diagnostics: [] };
+    }
+
+    case 'analyze_chunk_budgets': {
+      const ctx = await loadTargetSchematicSession(env, sql, sessionUser, args);
+      const limits =
+        args.limits && typeof args.limits === 'object'
+          ? (args.limits as Partial<ChunkBudgetLimits>)
+          : undefined;
+      const analysis = analyzeChunkBudgets(ctx.editorSession, limits);
+      return { ok: true, ...analysis };
     }
 
     case 'get_history': {
@@ -3644,6 +3892,23 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    name: 'expand_selection',
+    description: 'Expand or contract the active selection region in a cardinal direction or all directions',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['north', 'south', 'east', 'west', 'up', 'down', 'all'] },
+        amount: { type: 'number', description: 'Number of blocks to expand (negative to contract)' },
+      },
+      required: ['direction', 'amount'],
+    },
+  },
+  {
+    name: 'snap_selection_to_chunks',
+    description: 'Snap the X and Z bounds of the active selection outward to 16x16 Minecraft chunk boundaries',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'select_placements',
     description: 'Set selected placement IDs in the session',
     inputSchema: {
@@ -3725,12 +3990,14 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
   // ── 4. Region Operations ──
   {
     name: 'fill_selection',
-    description: 'Fill region or active selection with a block type',
+    description: 'Fill region or active selection with a block type or weighted pattern',
     inputSchema: {
       type: 'object',
       properties: {
         blockType: { type: 'string' },
         block: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern (e.g. "60%stone_bricks,40%mossy_stone_bricks")' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         bounds: { type: 'array', items: { type: 'number' } },
         worldBounds: { type: 'array', items: { type: 'number' } },
         placementId: { type: 'string' },
@@ -3744,6 +4011,8 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         block: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern (e.g. "60%stone_bricks,40%mossy_stone_bricks")' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         bounds: { type: 'array', items: { type: 'number' } },
         placementId: { type: 'string' },
       },
@@ -3751,7 +4020,7 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'replace_selection',
-    description: 'Replace blocks matching matcher with replacement in bounds or active selection',
+    description: 'Replace blocks matching matcher with replacement block or weighted pattern in bounds or active selection',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3759,6 +4028,8 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
         blockType: { type: 'string' },
         replacement: { type: 'string' },
         replacementBlock: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern for replacement' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         preserveProperties: { type: 'boolean' },
         bounds: { type: 'array', items: { type: 'number' } },
         worldBounds: { type: 'array', items: { type: 'number' } },
@@ -3774,18 +4045,22 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         matcher: { type: 'string' },
         replacement: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern for replacement' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         bounds: { type: 'array', items: { type: 'number' } },
       },
     },
   },
   {
     name: 'walls_selection',
-    description: 'Create walls around region bounds with optional interior fill',
+    description: 'Create walls around region bounds with optional weighted pattern and interior fill',
     inputSchema: {
       type: 'object',
       properties: {
         wallBlock: { type: 'string' },
         blockType: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern for walls' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         fillInterior: { type: 'string' },
         includeTop: { type: 'boolean' },
         includeBottom: { type: 'boolean' },
@@ -3802,6 +4077,8 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         wallBlock: { type: 'string' },
+        pattern: { type: 'string', description: 'Weighted block pattern for walls' },
+        seed: { type: 'number', description: 'Optional deterministic seed for pattern sampling' },
         bounds: { type: 'array', items: { type: 'number' } },
       },
     },
@@ -3923,6 +4200,56 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
         targetOrigin: { type: 'array', items: { type: 'number' } },
         intoPlacementId: { type: 'string' },
       },
+    },
+  },
+  {
+    name: 'rotate_clipboard',
+    description: 'Rotate a clipboard entry (or active entry) clockwise around Y by 90, 180, or 270 degrees',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        entryId: { type: 'string' },
+        rotationY: { type: 'number', enum: [90, 180, 270] },
+      },
+      required: ['rotationY'],
+    },
+  },
+  {
+    name: 'flip_clipboard',
+    description: 'Mirror/flip a clipboard entry (or active entry) across the X or Z axis',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        entryId: { type: 'string' },
+        axis: { type: 'string', enum: ['x', 'z'] },
+      },
+      required: ['axis'],
+    },
+  },
+  {
+    name: 'brush_stroke',
+    description: 'Apply a 3D brush stroke (sphere, cylinder, cube, flatten, smooth) with optional pattern and symmetry',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        center: { type: 'array', items: { type: 'number' }, description: '[x, y, z]' },
+        radius: { type: 'number' },
+        shape: { type: 'string', enum: ['sphere', 'cylinder', 'cube', 'flatten', 'smooth'] },
+        block: { type: 'string' },
+        pattern: { type: 'string' },
+        replaceAirOnly: { type: 'boolean' },
+        maskBlock: { type: 'string' },
+        seed: { type: 'number' },
+        symmetry: {
+          type: 'object',
+          properties: {
+            axis: { type: 'string', enum: ['x', 'z', 'xz'] },
+            pivot: { type: 'array', items: { type: 'number' } },
+          },
+          required: ['axis', 'pivot'],
+        },
+      },
+      required: ['center', 'radius', 'shape'],
     },
   },
   {
@@ -4257,6 +4584,27 @@ export const CLOUD_MCP_TOOLS: McpToolDefinition[] = [
     name: 'get_diagnostics',
     description: 'Get project diagnostic validation logs',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'analyze_chunk_budgets',
+    description: 'Analyze per-chunk (16x16 XZ) technical/redstone block counts and flag budget violations',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schematicId: { type: 'string' },
+        limits: {
+          type: 'object',
+          properties: {
+            tripwires: { type: 'number' },
+            dispensers: { type: 'number' },
+            hoppers: { type: 'number' },
+            pistons: { type: 'number' },
+            observers: { type: 'number' },
+            containers: { type: 'number' },
+          },
+        },
+      },
+    },
   },
   {
     name: 'get_history',

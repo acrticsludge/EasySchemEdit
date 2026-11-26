@@ -4,20 +4,35 @@
 // Can be executed and unit-tested in Node without DOM/Three.js dependencies.
 
 import type { Bounds3i, BlockStateId, Vec3i, Project } from '@easyschemedit/domain';
-import type {
-  ConflictResult,
-  ConflictEntry,
-  ConflictCategory,
-  MaterialReport,
-  Result,
+import {
+  analyzeChunkBudgets,
+  DEFAULT_CHUNK_BUDGET_LIMITS,
+  type ConflictResult,
+  type ConflictEntry,
+  type ConflictCategory,
+  type MaterialReport,
+  type ChunkBudgetAnalysis,
+  type ChunkBudgetLimits,
+  type ChunkBudgetRow,
+  type Result,
 } from '@easyschemedit/operations';
+
+export { DEFAULT_CHUNK_BUDGET_LIMITS };
 
 export type {
   ConflictResult,
   ConflictEntry,
   ConflictCategory,
   MaterialReport,
+  ChunkBudgetAnalysis,
+  ChunkBudgetLimits,
+  ChunkBudgetRow,
 };
+
+export function isWeightedPatternInput(input: string): boolean {
+  const trimmed = input.trim();
+  return trimmed.includes(',') || trimmed.includes('%');
+}
 import {
   createConflictNavigator,
   type ConflictNavigator,
@@ -66,6 +81,7 @@ export interface MaterialListControllerOptions {
 }
 
 export interface IEditorSessionStore {
+  readonly session?: any;
   query<T>(q: any): Promise<T>;
   execute(cmd: any, opts?: any): Promise<Result<any>>;
   undo(): Promise<Result<any>>;
@@ -827,6 +843,21 @@ export class MaterialListController {
 
   public toJson(): string {
     return JSON.stringify(this.getFilteredItems(), null, 2);
+  }
+
+  public getChunkBudgets(limits?: Partial<ChunkBudgetLimits>): ChunkBudgetAnalysis {
+    if (this.store.session) {
+      return analyzeChunkBudgets(this.store.session, limits);
+    }
+    return {
+      chunks: [],
+      totalChunks: 0,
+      violatingChunks: [],
+      limits: {
+        ...DEFAULT_CHUNK_BUDGET_LIMITS,
+        ...limits,
+      },
+    };
   }
 
   public subscribe(listener: () => void): () => void {

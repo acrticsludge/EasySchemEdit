@@ -16,6 +16,7 @@ export type {
   CuboidSelection,
   Selection,
   SelectionState,
+  SelectionExpandDirection,
 } from './selection.ts';
 
 export type {
@@ -69,6 +70,9 @@ export {
   boundsUnion,
   boundsIntersect,
   boundsVolume,
+  expandSelectionBounds,
+  shiftSelectionBounds,
+  snapBoundsToChunks,
 } from './selection.ts';
 
 export {
@@ -87,6 +91,8 @@ export type {
 
 export {
   ClipboardManager,
+  rotateClipboardEntry,
+  flipClipboardEntry,
 } from './clipboard.ts';
 
 export type {
@@ -207,6 +213,8 @@ export type {
   ClipboardPasteCommand,
   ClipboardDeleteCommand,
   ClipboardClearCommand,
+  ClipboardRotateCommand,
+  ClipboardFlipCommand,
   BakeCommand,
   Query,
   GetProjectQuery,
@@ -285,6 +293,38 @@ export {
   encodeRgbaToPng,
   uint8ArrayToBase64,
 } from './structure-analyzer.ts';
+
+export type {
+  WeightedBlockPatternEntry,
+  WeightedBlockPattern,
+} from './pattern.ts';
+
+export {
+  parseWeightedPattern,
+  sampleWeightedPattern,
+} from './pattern.ts';
+
+export type {
+  BrushShape,
+  BrushSymmetrySpec,
+  BrushStrokeSpec,
+  BrushStrokeResult,
+} from './brush.ts';
+
+export {
+  applyBrushStroke,
+} from './brush.ts';
+
+export type {
+  ChunkBudgetLimits,
+  ChunkBudgetRow,
+  ChunkBudgetAnalysis,
+} from './chunk-budget.ts';
+
+export {
+  DEFAULT_CHUNK_BUDGET_LIMITS,
+  analyzeChunkBudgets,
+} from './chunk-budget.ts';
 
 
 

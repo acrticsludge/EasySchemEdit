@@ -40,6 +40,21 @@ import {
   selectStructureByQuery,
   type DetectedStructure,
 } from '../../../packages/operations/src/structure-analyzer.ts';
+import {
+  applyBrushStroke,
+  type BrushShape,
+  type BrushSymmetrySpec,
+} from '../../../packages/operations/src/brush.ts';
+import {
+  analyzeChunkBudgets,
+  type ChunkBudgetLimits,
+} from '../../../packages/operations/src/chunk-budget.ts';
+import {
+  expandSelectionBounds,
+  snapBoundsToChunks,
+  type SelectionExpandDirection,
+  type SelectionState,
+} from '../../../packages/operations/src/selection.ts';
 
 // ============================================================================
 // Types
@@ -233,11 +248,15 @@ export function mapToolToCommands(
       const rawBounds = (args.worldBounds ?? args.bounds) as number[] | undefined;
       if (!rawBounds) return [];
       const bounds = tupleToBounds(rawBounds);
-      const block = parseBlockState((args.blockType ?? args.state ?? args.block) as string | undefined);
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
+      const block = pattern ? undefined : parseBlockState((args.blockType ?? args.state ?? args.block) as string | undefined);
       return [{
         type: 'region:fill',
         bounds,
-        block,
+        ...(block ? { block } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         placementId: args.placementId as string | undefined,
       }];
     }
@@ -246,12 +265,16 @@ export function mapToolToCommands(
       if (!rawBounds) return [];
       const bounds = tupleToBounds(rawBounds);
       const matcher = parseMatcher(args.blockType ?? args.matcher);
-      const replacement = parseBlockState((args.replacementBlock ?? args.replacement) as string | undefined);
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
+      const replacement = pattern ? undefined : parseBlockState((args.replacementBlock ?? args.replacement) as string | undefined);
       return [{
         type: 'region:replace',
         bounds,
         matcher,
-        replacement,
+        ...(replacement ? { replacement } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         preserveProperties: Boolean(args.preserveProperties),
         placementId: args.placementId as string | undefined,
       }];
@@ -286,10 +309,15 @@ export function mapToolToCommands(
     case 'walls_selection': {
       const rawBounds = (args.worldBounds ?? args.bounds) as number[] | undefined;
       if (!rawBounds) return [];
+      const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : undefined;
+      const seed = typeof args.seed === 'number' && Number.isFinite(args.seed) ? args.seed : undefined;
+      const wallBlock = pattern ? undefined : parseBlockState((args.blockType ?? args.wallBlock) as string | undefined);
       return [{
         type: 'region:walls',
         bounds: tupleToBounds(rawBounds),
-        wallBlock: parseBlockState((args.blockType ?? args.wallBlock) as string | undefined),
+        ...(wallBlock ? { wallBlock } : {}),
+        ...(pattern ? { pattern } : {}),
+        ...(seed !== undefined ? { seed } : {}),
         fillInterior: args.replacementBlock
           ? parseBlockState(args.replacementBlock as string)
           : args.fillInterior
@@ -441,6 +469,20 @@ export function mapToolToCommands(
         targetPosition: (args.targetOrigin ?? [0, 0, 0]) as Vec3i,
       }];
     }
+    case 'rotate_clipboard': {
+      return [{
+        type: 'clipboard:rotate',
+        entryId: args.entryId as string | undefined,
+        rotationY: Number(args.rotationY) as 90 | 180 | 270,
+      }];
+    }
+    case 'flip_clipboard': {
+      return [{
+        type: 'clipboard:flip',
+        entryId: args.entryId as string | undefined,
+        axis: args.axis as 'x' | 'z',
+      }];
+    }
     default:
       return [];
   }
@@ -486,10 +528,30 @@ export function createCommandBus(options?: CommandBusOptions): CommandBus {
       return options.previewEstimator(operation, args);
     }
 
+    if (
+      operation === 'rotate_clipboard' ||
+      operation === 'flip_clipboard' ||
+      operation === 'expand_selection' ||
+      operation === 'snap_selection_to_chunks'
+    ) {
+      return {
+        operation,
+        affectedPlacementIds: [],
+        affectedBounds: [],
+        candidateCells: 0,
+        changedCells: 0,
+        resultingNonAirCount: countTotalNonAir(session.snapshot()),
+        conflictImpact: { sameStateOverlapsResolved: 0, stateConflictsResolved: 0 },
+        estimatedUndoBytes: 0,
+        warnings: [],
+      };
+    }
+
     // Procedural build preview
     if (
       operation === 'set_block' ||
       operation === 'set_blocks' ||
+      operation === 'brush_stroke' ||
       operation === 'generate_shape' ||
       operation === 'generate_structure' ||
       operation === 'generate_build' ||
@@ -524,6 +586,19 @@ export function createCommandBus(options?: CommandBusOptions): CommandBus {
         changedCells = res.changedCells;
         placementId = res.placementId;
         bounds = res.bounds;
+      } else if (operation === 'brush_stroke') {
+        const res = applyBrushStroke(cloned, {
+          center: args.center as Vec3i,
+          radius: Number(args.radius),
+          shape: args.shape as BrushShape,
+          block: args.block as string | undefined,
+          pattern: args.pattern as string | undefined,
+          replaceAirOnly: args.replaceAirOnly as boolean | undefined,
+          maskBlock: args.maskBlock as string | undefined,
+          symmetry: args.symmetry as BrushSymmetrySpec | undefined,
+          seed: typeof args.seed === 'number' ? args.seed : undefined,
+        });
+        changedCells = res.changedCells;
       } else if (operation === 'generate_shape') {
         const res = generateShape(cloned, args as unknown as ShapeGenerationSpec);
         changedCells = res.changedCells;
@@ -765,6 +840,28 @@ export function createCommandBus(options?: CommandBusOptions): CommandBus {
         warnings: [],
         errorCode: res.ok ? undefined : 'SET_BLOCKS_FAILED',
         errorMessage: res.error,
+      };
+    }
+
+    if (operation === 'brush_stroke') {
+      const res = applyBrushStroke(session, {
+        center: args.center as Vec3i,
+        radius: Number(args.radius),
+        shape: args.shape as BrushShape,
+        block: args.block as string | undefined,
+        pattern: args.pattern as string | undefined,
+        replaceAirOnly: args.replaceAirOnly as boolean | undefined,
+        maskBlock: args.maskBlock as string | undefined,
+        symmetry: args.symmetry as BrushSymmetrySpec | undefined,
+        seed: typeof args.seed === 'number' ? args.seed : undefined,
+      });
+      return {
+        success: res.ok,
+        revision: res.revision,
+        changedCells: res.changedCells,
+        changedPlacements: [],
+        warnings: [],
+        errorCode: res.ok ? undefined : 'BRUSH_STROKE_FAILED',
       };
     }
 
@@ -1031,6 +1128,65 @@ export function createCommandBus(options?: CommandBusOptions): CommandBus {
       return {
         success: true,
         revision: session.revision,
+        changedCells: 0,
+        changedPlacements: [],
+        warnings: [],
+      };
+    } else if (operation === 'expand_selection' || operation === 'snap_selection_to_chunks') {
+      const activeReg = activeRegionId ? savedRegions.find((r) => r.id === activeRegionId) : undefined;
+      let currentBounds: Bounds3i | null = activeReg ? tupleToBounds(activeReg.bounds) : null;
+      if (!currentBounds) {
+        const selState = session.query<SelectionState>({ type: 'getSelection' });
+        if (selState?.selection?.kind === 'cuboid') {
+          const cb = selState.selection.bounds;
+          if (cb.maxX > cb.minX && cb.maxY > cb.minY && cb.maxZ > cb.minZ) {
+            currentBounds = {
+              min: [cb.minX, cb.minY, cb.minZ],
+              maxExclusive: [cb.maxX, cb.maxY, cb.maxZ],
+            };
+          }
+        }
+      }
+      if (!currentBounds) {
+        return {
+          success: false,
+          revision: session.revision,
+          changedCells: 0,
+          changedPlacements: [],
+          warnings: [],
+          errorCode: 'NO_SELECTION',
+          errorMessage: 'No active selection to modify',
+        };
+      }
+      const nextBounds =
+        operation === 'expand_selection'
+          ? expandSelectionBounds(currentBounds, args.direction as SelectionExpandDirection, Number(args.amount))
+          : snapBoundsToChunks(currentBounds);
+
+      if (activeReg) {
+        activeReg.bounds = [
+          nextBounds.min[0],
+          nextBounds.min[1],
+          nextBounds.min[2],
+          nextBounds.maxExclusive[0],
+          nextBounds.maxExclusive[1],
+          nextBounds.maxExclusive[2],
+        ];
+      }
+      const res = session.execute({
+        type: 'selection:edit',
+        bounds: {
+          minX: nextBounds.min[0],
+          minY: nextBounds.min[1],
+          minZ: nextBounds.min[2],
+          maxX: nextBounds.maxExclusive[0],
+          maxY: nextBounds.maxExclusive[1],
+          maxZ: nextBounds.maxExclusive[2],
+        },
+      });
+      return {
+        success: res.ok,
+        revision: res.ok ? res.revision : session.revision,
         changedCells: 0,
         changedPlacements: [],
         warnings: [],
@@ -1500,6 +1656,12 @@ export function createCommandBus(options?: CommandBusOptions): CommandBus {
       }
       case 'get_diagnostics': {
         return { diagnostics: [] };
+      }
+      case 'analyze_chunk_budgets': {
+        return analyzeChunkBudgets(
+          session,
+          args.limits as Partial<ChunkBudgetLimits> | undefined,
+        );
       }
       case 'get_operation_diff': {
         const history = session.query<HistoryQueryResult>({ type: 'getHistory' });

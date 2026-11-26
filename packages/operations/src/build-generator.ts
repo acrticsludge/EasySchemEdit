@@ -25,6 +25,9 @@ import { setBlock, getBlock } from '../../domain/volume-api.ts';
 import { resolveBlockAt } from '../../domain/effective-block.ts';
 import { localBlockToWorld, worldBlockToLocal } from '../../domain/coordinates.ts';
 import { EditorSession } from './session.ts';
+import { parseVoxelBlockState } from './pattern.ts';
+
+export { parseVoxelBlockState };
 
 // ============================================================================
 // Types
@@ -230,54 +233,6 @@ export const DEFAULT_STYLE_PALETTES: Record<StructureStyle, StructurePalette> = 
     trunk: 'minecraft:warped_stem',
   },
 };
-
-// ============================================================================
-// Block State Parser
-// ============================================================================
-
-/**
- * Parses block state strings like 'stone', 'minecraft:oak_Planks',
- * 'minecraft:oak_stairs[facing=north,half=bottom]' into canonical BlockStateId.
- */
-export function parseVoxelBlockState(input?: string): BlockStateId {
-  if (!input || input.trim() === '') {
-    return blockStateId('minecraft:stone');
-  }
-  const trimmed = input.trim();
-  let idPart = trimmed;
-  let propsPart: string | undefined;
-
-  const bracketIdx = trimmed.indexOf('[');
-  if (bracketIdx !== -1) {
-    idPart = trimmed.slice(0, bracketIdx);
-    const endBracket = trimmed.lastIndexOf(']');
-    if (endBracket !== -1 && endBracket > bracketIdx) {
-      propsPart = trimmed.slice(bracketIdx + 1, endBracket);
-    }
-  }
-
-  let id = idPart.trim().toLowerCase();
-  if (!id.includes(':')) {
-    id = `minecraft:${id}`;
-  }
-
-  const props: Record<string, string> = {};
-  if (propsPart && propsPart.trim() !== '') {
-    const pairs = propsPart.split(',');
-    for (const pair of pairs) {
-      const eqIdx = pair.indexOf('=');
-      if (eqIdx !== -1) {
-        const k = pair.slice(0, eqIdx).trim().toLowerCase();
-        const v = pair.slice(eqIdx + 1).trim().toLowerCase();
-        if (k && v) {
-          props[k] = v;
-        }
-      }
-    }
-  }
-
-  return blockStateId(id, props);
-}
 
 // ============================================================================
 // Deterministic Random Number Generator

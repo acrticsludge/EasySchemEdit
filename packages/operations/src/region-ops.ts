@@ -23,6 +23,11 @@ import {
   CANONICAL_AIR,
   VANILLA_AIR_LIKE,
 } from '../../domain/block-state.ts';
+import {
+  parseWeightedPattern,
+  sampleWeightedPattern,
+  type WeightedBlockPattern,
+} from './pattern.ts';
 
 export type BlockStateMatcher = {
   mode: 'exact' | 'block-id-only' | 'block-id-and-properties';
@@ -33,6 +38,8 @@ export type BlockStateMatcher = {
 export type FillOperation = {
   kind: 'fill';
   state: BlockStateId;
+  pattern?: string;
+  seed?: number;
 };
 
 export type ReplaceOperation = {
@@ -40,6 +47,8 @@ export type ReplaceOperation = {
   matcher: BlockStateMatcher;
   replacement: BlockStateId;
   preserveProperties: boolean;
+  pattern?: string;
+  seed?: number;
 };
 
 export type DeleteOperation = {
@@ -59,6 +68,8 @@ export type WallsOperation = {
   includeBottom: boolean;
   wallBlock: BlockStateId;
   fillInterior: BlockStateId | null;
+  pattern?: string;
+  seed?: number;
 };
 
 export type RegionOperation =
@@ -259,6 +270,12 @@ export class RegionOperationEngine {
     let totalChangedCells = 0;
     let totalCandidateCells = 0;
 
+    const parsedPattern: WeightedBlockPattern | null =
+      (operation.kind === 'fill' || operation.kind === 'replace' || operation.kind === 'walls') &&
+      operation.pattern
+        ? parseWeightedPattern(operation.pattern)
+        : null;
+
     // Determine which placements are editable targets
     const editablePlacements = project.placements.filter((p) => {
       if (p.locked) {
@@ -274,7 +291,7 @@ export class RegionOperationEngine {
       const clamped = boundsClampToPlacement(targetBounds, placement);
       if (!clamped) continue;
 
-      const result = this.applyToPlacement(placement, operation, clamped, warnings);
+      const result = this.applyToPlacement(placement, operation, clamped, warnings, parsedPattern);
       totalChangedCells += result.changedCells;
       totalCandidateCells += result.candidateCells;
 
@@ -311,6 +328,7 @@ export class RegionOperationEngine {
     operation: RegionOperation,
     bounds: Bounds3i,
     warnings: string[],
+    parsedPattern: WeightedBlockPattern | null,
   ): { changedCells: number; candidateCells: number } {
     let changedCells = 0;
     let candidateCells = 0;
@@ -337,19 +355,24 @@ export class RegionOperationEngine {
 
           switch (operation.kind) {
             case 'fill':
-              newState = operation.state;
+              newState = parsedPattern
+                ? sampleWeightedPattern(parsedPattern, operation.seed, worldBlock)
+                : operation.state;
               shouldWrite = true;
               break;
 
             case 'replace':
               if (matchesBlockState(currentState, operation.matcher)) {
+                const targetBase = parsedPattern
+                  ? sampleWeightedPattern(parsedPattern, operation.seed, worldBlock)
+                  : operation.replacement;
                 const mergedProps = mergeProperties(
                   currentState.props,
-                  operation.replacement.props,
+                  targetBase.props,
                   operation.preserveProperties,
                 );
                 newState = {
-                  id: operation.replacement.id,
+                  id: targetBase.id,
                   props: mergedProps,
                 };
                 shouldWrite = true;
@@ -404,7 +427,9 @@ export class RegionOperationEngine {
                 } else if (isBottom && !operation.includeBottom) {
                   shouldWrite = false;
                 } else {
-                  newState = operation.wallBlock;
+                  newState = parsedPattern
+                    ? sampleWeightedPattern(parsedPattern, operation.seed, worldBlock)
+                    : operation.wallBlock;
                   shouldWrite = true;
                 }
               } else {
