@@ -1,11 +1,12 @@
 // apps/web/src/editor/layout/OutlinerPanel.tsx
-// Left outliner dock panel: import groups, placement list, visibility/lock/duplicate/delete toggles.
-// Precision-instrument styling; logic adheres to SUBSPEC-G section 6.2, G2.
+// Left outliner dock panel: import groups (expand/collapse), placement rows with
+// visibility/lock/conflict, multi-select, inline rename, drag + keyboard reorder,
+// bulk actions and a right-click context menu. SUBSPEC-G §6.2, G1, G2.
+// Precision-instrument styling; state reads through glyph/word plus color.
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import type { EditorSessionStore } from '../session-store.ts';
 import type { WorkspaceControllers } from './layout-bridge.ts';
-import type { Placement } from '@easyschemedit/domain';
 import { Icon } from '../ui/index.ts';
 
 export interface OutlinerPanelProps {
@@ -15,7 +16,24 @@ export interface OutlinerPanelProps {
   className?: string;
   onSelectPlacement?: (id: string | null) => void;
   selectedPlacementId?: string | null;
+  /** Bumped by the shell when the session changes, so memoized rows recompute. */
+  revision?: number;
 }
+
+const ACTION_LABELS: Record<string, string> = {
+  duplicate: 'Duplicate',
+  delete: 'Delete',
+  bake: 'Bake',
+  export: 'Select for Export',
+  'set-origin': 'Edit Origin',
+  focus: 'Focus',
+  group: 'Group',
+  ungroup: 'Ungroup',
+  hide: 'Hide',
+  show: 'Show',
+  lock: 'Lock',
+  unlock: 'Unlock',
+};
 
 export function OutlinerPanel({
   store,
@@ -24,107 +42,289 @@ export function OutlinerPanel({
   className = '',
   onSelectPlacement,
   selectedPlacementId: propSelectedId,
+  revision = 0,
 }: OutlinerPanelProps) {
   const [filterText, setFilterText] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const dragCounter = useRef(0);
+
   const snapshot = store.getSnapshot();
   const placements = snapshot.project?.placements ?? [];
   const importGroups = snapshot.project?.importGroups ?? [];
   const selectedPlacementId = propSelectedId !== undefined
     ? propSelectedId
     : (controllers?.inspector.context().selectedPlacementId ?? null);
+  const multiSelected: string[] = useMemo(() => {
+    const fromController = controllers?.outliner.selectedIds() ?? [];
+    if (fromController.length > 0) return fromController;
+    return selectedPlacementId ? [selectedPlacementId] : [];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [controllers, revision, selectedPlacementId]);
 
-  // Filtered placements
+  // Display order: highest precedence first (top wins).
+  const displayPlacements = useMemo(() => {
+    const order = controllers?.outliner.precedenceOrder();
+    if (!order) return [...placements].reverse();
+    const byId = new Map(placements.map((p) => [p.id, p]));
+    return order.map((id) => byId.get(id)).filter(Boolean) as typeof placements;
+  }, [placements, controllers, revision]);
+
   const filteredPlacements = useMemo(() => {
-    if (!filterText.trim()) return placements;
+    if (!filterText.trim()) return displayPlacements;
     const lower = filterText.toLowerCase();
-    return placements.filter((p) => p.name.toLowerCase().includes(lower) || p.id.toLowerCase().includes(lower));
-  }, [placements, filterText]);
+    return displayPlacements.filter(
+      (p) => p.name.toLowerCase().includes(lower) || p.id.toLowerCase().includes(lower),
+    );
+  }, [displayPlacements, filterText]);
 
-  const handleSelectPlacement = (id: string) => {
-    const nextId = id === selectedPlacementId ? null : id;
-    if (nextId === null) {
-      controllers?.selectPlacement(null);
-      controllers?.outliner.clearSelection?.();
-      onSelectPlacement?.(null);
+  const groupedIds = useMemo(() => new Set(importGroups.flatMap((g) => g.placementIds)), [importGroups]);
+  const ungrouped = filteredPlacements.filter((p) => !groupedIds.has(p.id));
+
+  const handleSelectPlacement = (e: React.MouseEvent, id: string) => {
+    const mode = e.shiftKey ? 'range' : (e.ctrlKey || e.metaKey) ? 'toggle' : 'replace';
+    if (controllers) {
+      controllers.outliner.select(id, mode);
+      const next = controllers.outliner.selectedIds();
+      controllers.selectPlacement(next[0] ?? null);
+      onSelectPlacement?.(next[0] ?? null);
     } else {
-      controllers?.selectPlacement(nextId);
-      controllers?.outliner.select(nextId, 'replace');
-      onSelectPlacement?.(nextId);
+      onSelectPlacement?.(selectedPlacementId === id ? null : id);
     }
   };
 
   const handleToggleVisibility = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    if (controllers) {
-      void controllers.togglePlacementVisibility(id);
-    } else {
-      const p = placements.find((x) => x.id === id);
-      if (p) {
-        void store.execute({
-          type: 'placement:setHidden',
-          placementId: id,
-          hidden: p.visible,
-          visible: !p.visible,
-        });
-      }
-    }
+    void controllers?.togglePlacementVisibility(id);
   };
 
   const handleToggleLock = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    if (controllers) {
-      void controllers.togglePlacementLock(id);
-    } else {
-      const p = placements.find((x) => x.id === id);
-      if (p) {
-        void store.execute({
-          type: 'placement:setLocked',
-          placementId: id,
-          locked: !p.locked,
-        });
+    void controllers?.togglePlacementLock(id);
+  };
+
+  const beginRename = (id: string, current: string) => {
+    setRenamingId(id);
+    setRenameValue(current);
+  };
+
+  const commitRename = () => {
+    if (renamingId && renameValue.trim()) {
+      controllers?.outliner.rename(renamingId, renameValue.trim());
+    }
+    setRenamingId(null);
+  };
+
+  const handleRowKeyDown = (e: React.KeyboardEvent, id: string, name: string) => {
+    if (e.key === 'F2') {
+      e.preventDefault();
+      beginRename(id, name);
+      return;
+    }
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      controllers?.outliner.select(id, 'replace');
+      if (e.key === 'ArrowUp') controllers?.outliner.moveSelectionUp();
+      else controllers?.outliner.moveSelectionDown();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      const first = filteredPlacements[0]?.id;
+      const last = filteredPlacements[filteredPlacements.length - 1]?.id;
+      if (first && last) {
+        controllers?.outliner.select(first, 'replace');
+        controllers?.outliner.select(last, 'range');
       }
     }
   };
 
-  const handleDeletePlacement = (e: React.MouseEvent, id: string) => {
-    e.stopPropagation();
-    void store.execute({
-      type: 'placement:delete',
-      placementId: id,
-    });
-    if (selectedPlacementId === id) {
-      controllers?.selectPlacement(null);
-      controllers?.outliner.clearSelection?.();
-      onSelectPlacement?.(null);
+  const handleDrop = (e: React.DragEvent, targetId: string) => {
+    e.preventDefault();
+    dragCounter.current = 0;
+    setDropTarget(null);
+    if (!dragId || dragId === targetId) {
+      setDragId(null);
+      return;
     }
+    const order = controllers?.outliner.precedenceOrder() ?? [];
+    const toIndex = order.indexOf(targetId);
+    if (toIndex !== -1) controllers?.outliner.movePlacement(dragId, toIndex);
+    setDragId(null);
   };
 
-  const handleDuplicatePlacement = async (e: React.MouseEvent, id: string) => {
+  const openMenu = (e: React.MouseEvent, id: string) => {
+    e.preventDefault();
     e.stopPropagation();
-    const p = placements.find((x) => x.id === id);
-    if (!p || p.locked) return;
-    const minX = p.volume?.bounds?.min?.[0] ?? 0;
-    const maxX = p.volume?.bounds?.maxExclusive?.[0] ?? 1;
-    const width = Math.max(1, maxX - minX) + 1;
-    const res = await store.execute({
-      type: 'placement:duplicate',
-      placementId: id,
-      offset: [width, 0, 0],
-    });
-    if (res.ok) {
-      const newId = (res as any).changed?.placementIds?.[0] ?? (res as any).data?.changed?.placementIds?.[0];
-      if (newId) {
-        controllers?.selectPlacement(newId);
-        controllers?.outliner.select(newId, 'replace');
-        onSelectPlacement?.(newId);
-      }
+    if (!multiSelected.includes(id)) {
+      controllers?.outliner.select(id, 'replace');
+      controllers?.selectPlacement(id);
+      onSelectPlacement?.(id);
     }
+    // Render on the next frame so the menu is not immediately closed by the
+    // click that opened it (the aside's onClick closes any open menu).
+    requestAnimationFrame(() => setMenu({ id, x: e.clientX, y: e.clientY }));
+  };
+
+  const runAction = (action: string, id: string) => {
+    const ids = multiSelected.length > 1 ? multiSelected : [id];
+    controllers?.outliner.runContextAction(action, id);
+    for (const extra of ids) {
+      if (extra !== id) controllers?.outliner.runContextAction(action, extra);
+    }
+    setMenu(null);
+  };
+
+  const renderRow = (placement: (typeof placements)[number], index: number) => {
+    const isSelected = selectedPlacementId === placement.id;
+    const isMulti = multiSelected.includes(placement.id);
+    const min = placement.volume?.bounds?.min ?? [0, 0, 0];
+    const max = placement.volume?.bounds?.maxExclusive ?? [0, 0, 0];
+    const w = Math.max(0, max[0] - min[0]);
+    const h = Math.max(0, max[1] - min[1]);
+    const d = Math.max(0, max[2] - min[2]);
+    const conflict = controllers?.outliner.conflictOf(placement.id) ?? 'none';
+    const isRenaming = renamingId === placement.id;
+    const isDropTarget = dropTarget === placement.id && dragId !== placement.id;
+
+    return (
+      <div
+        key={placement.id}
+        role="treeitem"
+        aria-selected={isMulti}
+        aria-level={1}
+        tabIndex={isSelected ? 0 : -1}
+        draggable={!isRenaming}
+        onDragStart={() => setDragId(placement.id)}
+        onDragEnd={() => { setDragId(null); setDropTarget(null); dragCounter.current = 0; }}
+        onDragEnter={() => setDropTarget(placement.id)}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => handleDrop(e, placement.id)}
+        onClick={(e) => handleSelectPlacement(e, placement.id)}
+        onDoubleClick={() => beginRename(placement.id, placement.name)}
+        onContextMenu={(e) => openMenu(e, placement.id)}
+        onKeyDown={(e) => handleRowKeyDown(e, placement.id, placement.name)}
+        title="Double-click to rename, right-click for actions, Alt+Up/Down reorders"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          minHeight: '24px',
+          padding: '0 8px',
+          backgroundColor: isMulti ? 'var(--signal-wash)' : 'transparent',
+          borderLeft: isMulti ? '1px solid var(--signal)' : '1px solid transparent',
+          borderBottom: isDropTarget ? '2px solid var(--signal)' : '1px solid var(--line)',
+          cursor: 'pointer',
+          opacity: placement.visible ? 1 : 0.5,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+          <span style={{ ...numericStyle, color: 'var(--text-faint)', width: '16px', textAlign: 'right' }}>
+            {index + 1}
+          </span>
+
+          <button
+            type="button"
+            onClick={(e) => handleToggleVisibility(e, placement.id)}
+            title={placement.visible ? 'Hide Placement' : 'Show Placement'}
+            aria-label={placement.visible ? 'Hide Placement' : 'Show Placement'}
+            style={{ ...iconButtonStyle, color: placement.visible ? 'var(--text-dim)' : 'var(--text-faint)' }}
+          >
+            <Icon name={placement.visible ? 'eye' : 'eyeOff'} size={16} />
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => handleToggleLock(e, placement.id)}
+            title={placement.locked ? 'Unlock Placement' : 'Lock Placement'}
+            aria-label={placement.locked ? 'Unlock Placement' : 'Lock Placement'}
+            style={{ ...iconButtonStyle, color: placement.locked ? 'var(--warn)' : 'var(--text-faint)' }}
+          >
+            <Icon name={placement.locked ? 'lock' : 'unlock'} size={16} />
+          </button>
+
+          {isRenaming ? (
+            <input
+              autoFocus
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitRename();
+                if (e.key === 'Escape') setRenamingId(null);
+              }}
+              onClick={(e) => e.stopPropagation()}
+              style={renameInputStyle}
+            />
+          ) : (
+            <span
+              style={{
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                fontWeight: isMulti ? 600 : 400,
+                color: 'var(--text)',
+              }}
+              title={placement.name}
+            >
+              {placement.name}
+            </span>
+          )}
+
+          {conflict !== 'none' && conflict !== 'clean' && (
+            <span
+              title={conflict === 'state' ? 'Overlapping blocks with different states' : 'Overlapping blocks with the same state'}
+              aria-label={conflict === 'state' ? 'State conflict' : 'Same-state overlap'}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                color: conflict === 'state' ? 'var(--danger)' : 'var(--warn)',
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="conflict" size={12} />
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+          <span style={{ ...numericStyle, color: 'var(--text-dim)', marginRight: '4px' }}>
+            {w} x {h} x {d}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); controllers?.outliner.runContextAction('duplicate', placement.id); }}
+            title="Duplicate Side-by-Side"
+            aria-label="Duplicate Side-by-Side"
+            disabled={placement.locked}
+            style={{ ...iconButtonStyle, color: 'var(--text-dim)', opacity: placement.locked ? 0.3 : 0.7 }}
+          >
+            <Icon name="duplicate" size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); controllers?.outliner.runContextAction('delete', placement.id); }}
+            title="Delete Placement"
+            aria-label="Delete Placement"
+            disabled={placement.locked}
+            style={{ ...iconButtonStyle, color: 'var(--danger)', opacity: placement.locked ? 0.3 : 0.7 }}
+          >
+            <Icon name="trash" size={16} />
+          </button>
+        </div>
+      </div>
+    );
   };
 
   return (
     <aside
       className={`editor-outliner-panel ${className}`}
       aria-label="Hierarchy Outliner"
+      onClick={() => setMenu(null)}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -136,6 +336,7 @@ export function OutlinerPanel({
         fontSize: '12px',
         overflow: 'hidden',
         userSelect: 'none',
+        position: 'relative',
       }}
     >
       {/* Panel Header */}
@@ -166,7 +367,6 @@ export function OutlinerPanel({
             Top wins
           </span>
         </div>
-
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           {onCollapse && (
             <button
@@ -189,6 +389,7 @@ export function OutlinerPanel({
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
           placeholder="Filter placements..."
+          aria-label="Filter placements"
           style={{
             width: '100%',
             height: '26px',
@@ -201,159 +402,102 @@ export function OutlinerPanel({
         />
       </div>
 
-      {/* Placements List */}
-      <div
-        style={{
-          flex: 1,
-          overflowY: 'auto',
-          overflowX: 'hidden',
-        }}
-        role="tree"
-        aria-label="Placements"
-      >
+      {/* Groups + Placements */}
+      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }} role="tree" aria-label="Placements" aria-multiselectable="true">
         {filteredPlacements.length === 0 ? (
-          <div
-            style={{
-              padding: '24px 12px',
-              textAlign: 'center',
-              color: 'var(--text-dim)',
-            }}
-          >
+          <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--text-dim)' }}>
             {placements.length === 0
               ? 'No placements yet. Import a schematic (.schem / .litematic) to begin.'
               : 'No matching placements found.'}
           </div>
         ) : (
-          filteredPlacements.map((placement, index) => {
-            const isSelected = selectedPlacementId === placement.id;
-            const min = placement.volume?.bounds?.min ?? [0, 0, 0];
-            const max = placement.volume?.bounds?.maxExclusive ?? [0, 0, 0];
-            const w = Math.max(0, max[0] - min[0]);
-            const h = Math.max(0, max[1] - min[1]);
-            const d = Math.max(0, max[2] - min[2]);
-
-            return (
-              <div
-                key={placement.id}
-                role="treeitem"
-                aria-selected={isSelected}
-                onClick={() => handleSelectPlacement(placement.id)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  minHeight: '24px',
-                  padding: '0 8px',
-                  backgroundColor: isSelected ? 'var(--signal-wash)' : 'transparent',
-                  borderLeft: isSelected ? '1px solid var(--signal)' : '1px solid transparent',
-                  borderBottom: '1px solid var(--line)',
-                  cursor: 'pointer',
-                  opacity: placement.visible ? 1 : 0.5,
-                }}
-              >
-                {/* Left: Precedence Index, Visibility, Lock, Name */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-                  <span
-                    style={{
-                      ...numericStyle,
-                      color: 'var(--text-faint)',
-                      width: '16px',
-                      textAlign: 'right',
-                    }}
+          <>
+            {importGroups.map((group) => {
+              const expanded = expandedGroups.has(group.id);
+              const groupRows = group.placementIds
+                .map((pid) => filteredPlacements.find((p) => p.id === pid))
+                .filter(Boolean) as typeof placements;
+              if (groupRows.length === 0) return null;
+              return (
+                <div key={group.id}>
+                  <div
+                    role="treeitem"
+                    aria-expanded={expanded}
+                    onClick={() =>
+                      setExpandedGroups((prev) => {
+                        const next = new Set(prev);
+                        if (expanded) next.delete(group.id);
+                        else next.add(group.id);
+                        return next;
+                      })
+                    }
+                    style={groupHeaderStyle}
                   >
-                    {index + 1}
-                  </span>
-
-                  {/* Visibility Button */}
-                  <button
-                    type="button"
-                    onClick={(e) => handleToggleVisibility(e, placement.id)}
-                    title={placement.visible ? 'Hide Placement' : 'Show Placement'}
-                    aria-label={placement.visible ? 'Hide Placement' : 'Show Placement'}
-                    style={{
-                      ...iconButtonStyle,
-                      color: placement.visible ? 'var(--text-dim)' : 'var(--text-faint)',
-                    }}
-                  >
-                    <Icon name={placement.visible ? 'eye' : 'eyeOff'} size={16} />
-                  </button>
-
-                  {/* Lock Button */}
-                  <button
-                    type="button"
-                    onClick={(e) => handleToggleLock(e, placement.id)}
-                    title={placement.locked ? 'Unlock Placement' : 'Lock Placement'}
-                    aria-label={placement.locked ? 'Unlock Placement' : 'Lock Placement'}
-                    style={{
-                      ...iconButtonStyle,
-                      color: placement.locked ? 'var(--warn)' : 'var(--text-faint)',
-                    }}
-                  >
-                    <Icon name={placement.locked ? 'lock' : 'unlock'} size={16} />
-                  </button>
-
-                  {/* Placement Name */}
-                  <span
-                    style={{
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      fontWeight: isSelected ? 600 : 400,
-                      color: 'var(--text)',
-                    }}
-                    title={placement.name}
-                  >
-                    {placement.name}
-                  </span>
+                    <span style={{ display: 'inline-flex', color: 'var(--text-dim)' }}>
+                      <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} />
+                    </span>
+                    <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {group.name}
+                    </span>
+                    <span style={{ ...numericStyle, color: 'var(--text-faint)', marginLeft: 'auto' }}>
+                      {group.placementIds.length}
+                    </span>
+                  </div>
+                  {expanded && groupRows.map((p) => renderRow(p, displayPlacements.indexOf(p)))}
                 </div>
-
-                {/* Right: Dimensions & Quick Actions */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-                  <span
-                    style={{
-                      ...numericStyle,
-                      color: 'var(--text-dim)',
-                      marginRight: '4px',
-                    }}
-                  >
-                    {w} x {h} x {d}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={(e) => handleDuplicatePlacement(e, placement.id)}
-                    title="Duplicate Side-by-Side (Ctrl+D)"
-                    aria-label="Duplicate Side-by-Side (Ctrl+D)"
-                    disabled={placement.locked}
-                    style={{
-                      ...iconButtonStyle,
-                      color: 'var(--text-dim)',
-                      opacity: placement.locked ? 0.3 : 0.7,
-                    }}
-                  >
-                    <Icon name="duplicate" size={16} />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={(e) => handleDeletePlacement(e, placement.id)}
-                    title="Delete Placement"
-                    aria-label="Delete Placement"
-                    disabled={placement.locked}
-                    style={{
-                      ...iconButtonStyle,
-                      color: 'var(--danger)',
-                      opacity: placement.locked ? 0.3 : 0.7,
-                    }}
-                  >
-                    <Icon name="trash" size={16} />
-                  </button>
-                </div>
-              </div>
-            );
-          })
+              );
+            })}
+            {ungrouped.map((p) => renderRow(p, displayPlacements.indexOf(p)))}
+          </>
         )}
       </div>
+
+      {/* Context Menu */}
+      {menu && (
+        <div
+          role="menu"
+          aria-label="Placement actions"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            left: Math.min(menu.x, window.innerWidth - 190),
+            top: Math.min(menu.y, window.innerHeight - 340),
+            width: '180px',
+            backgroundColor: 'var(--ink-800)',
+            border: '1px solid var(--line-strong)',
+            boxShadow: '0 8px 24px rgba(0,0,0,.5)',
+            zIndex: 1000,
+            padding: '4px 0',
+          }}
+        >
+          <div style={{ padding: '4px 12px', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.1em', color: 'var(--text-faint)' }}>
+            {multiSelected.length > 1 ? `${multiSelected.length} selected` : 'Placement'}
+          </div>
+          {(controllers?.outliner.contextMenuActions(menu.id) ?? []).map(({ action, enabled }) => (
+            <button
+              key={action}
+              role="menuitem"
+              type="button"
+              disabled={!enabled}
+              onClick={() => runAction(action, menu.id)}
+              style={{
+                display: 'flex',
+                width: '100%',
+                alignItems: 'center',
+                padding: '6px 12px',
+                background: 'transparent',
+                border: 'none',
+                color: enabled ? (action === 'delete' ? 'var(--danger)' : 'var(--text)') : 'var(--text-faint)',
+                cursor: enabled ? 'pointer' : 'not-allowed',
+                fontSize: '12px',
+                textAlign: 'left',
+              }}
+            >
+              {ACTION_LABELS[action] ?? action}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Panel Footer */}
       <div
@@ -372,7 +516,11 @@ export function OutlinerPanel({
         <span>
           <span style={numericStyle}>{placements.length}</span> {placements.length === 1 ? 'placement' : 'placements'}
         </span>
-        {selectedPlacementId && <span><span style={numericStyle}>1</span> selected</span>}
+        {multiSelected.length > 0 && (
+          <span>
+            <span style={numericStyle}>{multiSelected.length}</span> selected
+          </span>
+        )}
       </div>
     </aside>
   );
@@ -404,4 +552,27 @@ const iconButtonStyle: React.CSSProperties = {
   border: 'none',
   color: 'var(--text-dim)',
   cursor: 'pointer',
+};
+
+const groupHeaderStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  height: '24px',
+  padding: '0 8px',
+  borderBottom: '1px solid var(--line)',
+  backgroundColor: 'var(--ink-900)',
+  cursor: 'pointer',
+  fontSize: '11px',
+};
+
+const renameInputStyle: React.CSSProperties = {
+  flex: 1,
+  minWidth: 0,
+  height: '20px',
+  padding: '0 4px',
+  backgroundColor: 'var(--ink-900)',
+  border: '1px solid var(--signal)',
+  color: 'var(--text)',
+  fontSize: '12px',
 };

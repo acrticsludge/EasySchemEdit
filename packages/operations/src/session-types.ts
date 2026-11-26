@@ -121,6 +121,14 @@ export type PlacementMoveCommand = {
   offset?: Vec3i;
 };
 
+// Changes Project.placements array order, which is the overlap precedence (SUBSPEC-A §7.2).
+export type PlacementReorderCommand = {
+  type: 'placement:reorder' | 'placement.reorder' | 'placement_reorder';
+  placementId?: string;
+  fromIndex?: number;
+  toIndex: number;
+};
+
 export type PlacementRotateCommand = {
   type: 'placement:rotate' | 'placement.rotate' | 'placement_rotate';
   placementId: string;
@@ -231,7 +239,9 @@ export type SelectionEditCommand = {
 export type RegionFillCommand = {
   type: 'region:fill' | 'region.fill' | 'region_fill' | 'fill';
   bounds: Bounds3i;
-  block: BlockStateId;
+  block?: BlockStateId;
+  pattern?: string;
+  seed?: number;
   placementId?: string;
   options?: RegionOperationOptions;
 };
@@ -240,7 +250,9 @@ export type RegionReplaceCommand = {
   type: 'region:replace' | 'region.replace' | 'region_replace' | 'replace';
   bounds: Bounds3i;
   matcher: BlockStateMatcher;
-  replacement: BlockStateId;
+  replacement?: BlockStateId;
+  pattern?: string;
+  seed?: number;
   preserveProperties?: boolean;
   placementId?: string;
   options?: RegionOperationOptions;
@@ -266,7 +278,9 @@ export type RegionHollowCommand = {
 export type RegionWallsCommand = {
   type: 'region:walls' | 'region.walls' | 'region_walls' | 'walls';
   bounds: Bounds3i;
-  wallBlock: BlockStateId;
+  wallBlock?: BlockStateId;
+  pattern?: string;
+  seed?: number;
   fillInterior?: BlockStateId | null;
   includeTop?: boolean;
   includeBottom?: boolean;
@@ -321,6 +335,18 @@ export type ClipboardClearCommand = {
   type: 'clipboard:clear' | 'clipboard.clear' | 'clipboard_clear';
 };
 
+export type ClipboardRotateCommand = {
+  type: 'clipboard:rotate' | 'clipboard.rotate' | 'clipboard_rotate';
+  entryId?: string;
+  rotationY: 90 | 180 | 270;
+};
+
+export type ClipboardFlipCommand = {
+  type: 'clipboard:flip' | 'clipboard.flip' | 'clipboard_flip';
+  entryId?: string;
+  axis: 'x' | 'z';
+};
+
 // ============================================================================
 // Bake Command
 // ============================================================================
@@ -343,6 +369,7 @@ export type Command =
   | PlacementDuplicateCommand
   | PlacementRenameCommand
   | PlacementMoveCommand
+  | PlacementReorderCommand
   | PlacementRotateCommand
   | PlacementMirrorCommand
   | PlacementTransformCommand
@@ -364,6 +391,8 @@ export type Command =
   | ClipboardPasteCommand
   | ClipboardDeleteCommand
   | ClipboardClearCommand
+  | ClipboardRotateCommand
+  | ClipboardFlipCommand
   | BakeCommand;
 
 // ============================================================================

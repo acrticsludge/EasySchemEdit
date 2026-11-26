@@ -41,6 +41,18 @@ export interface WorkspaceShellProps {
   onSave?: () => void;
   onOpenProjects?: () => void;
   onOpenMcpHub?: () => void;
+  onOpenShapes?: ToolbarProps['onOpenShapes'];
+  ySliceEnabled?: ToolbarProps['ySliceEnabled'];
+  ySliceMin?: ToolbarProps['ySliceMin'];
+  ySliceMax?: ToolbarProps['ySliceMax'];
+  onToggleYSlice?: ToolbarProps['onToggleYSlice'];
+  onChangeYSlice?: ToolbarProps['onChangeYSlice'];
+  symmetryMode?: ToolbarProps['symmetryMode'];
+  onCycleSymmetry?: ToolbarProps['onCycleSymmetry'];
+  brushConfig?: ToolbarProps['brushConfig'];
+  onChangeBrushConfig?: ToolbarProps['onChangeBrushConfig'];
+  activeBlockId?: ToolbarProps['activeBlockId'];
+  onChangeActiveBlockId?: ToolbarProps['onChangeActiveBlockId'];
   mcpLiveSyncActive?: boolean;
   isDirty?: boolean;
   isSaving?: boolean;
@@ -74,6 +86,18 @@ export function WorkspaceShell({
   onSave,
   onOpenProjects,
   onOpenMcpHub,
+  onOpenShapes,
+  ySliceEnabled,
+  ySliceMin,
+  ySliceMax,
+  onToggleYSlice,
+  onChangeYSlice,
+  symmetryMode,
+  onCycleSymmetry,
+  brushConfig,
+  onChangeBrushConfig,
+  activeBlockId,
+  onChangeActiveBlockId,
   mcpLiveSyncActive,
   isDirty,
   isSaving,
@@ -266,6 +290,18 @@ export function WorkspaceShell({
         onSave={onSave}
         onOpenProjects={onOpenProjects}
         onOpenMcpHub={onOpenMcpHub}
+        onOpenShapes={onOpenShapes}
+        ySliceEnabled={ySliceEnabled}
+        ySliceMin={ySliceMin}
+        ySliceMax={ySliceMax}
+        onToggleYSlice={onToggleYSlice}
+        onChangeYSlice={onChangeYSlice}
+        symmetryMode={symmetryMode}
+        onCycleSymmetry={onCycleSymmetry}
+        brushConfig={brushConfig}
+        onChangeBrushConfig={onChangeBrushConfig}
+        activeBlockId={activeBlockId}
+        onChangeActiveBlockId={onChangeActiveBlockId}
         mcpLiveSyncActive={mcpLiveSyncActive}
         isDirty={isDirty}
         isSaving={isSaving}
@@ -314,6 +350,7 @@ export function WorkspaceShell({
                 <OutlinerPanel
                   store={store}
                   controllers={controllers}
+                  revision={store.getSnapshot().revision}
                   selectedPlacementId={effectiveSelectedId}
                   onSelectPlacement={handleSelectPlacement}
                   onCollapse={() => {

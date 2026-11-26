@@ -1064,6 +1064,73 @@ function detectSceneConflictsFast(
     overallCategory = 'same-state';
   }
 
+  // The pair scan above reports each overlapping position once, for the first pair it
+  // meets, so a third placement in the same cell is missing from owners and its state
+  // never reaches the category. Complete those entries: owners become every visible
+  // placement holding a non-air block there, and the category compares all their states.
+  if (needsDeduplication && entries.length > 0) {
+    const placementsByIndex = visiblePlacements;
+    const stateAt = (placement: PlacementType, pos: Vec3i): BlockStateId | null => {
+      const local = worldToLocalBlock(placement, pos);
+      if (!local) return null;
+      const { min, maxExclusive } = placement.volume.bounds;
+      if (
+        local[0] < min[0] || local[0] >= maxExclusive[0] ||
+        local[1] < min[1] || local[1] >= maxExclusive[1] ||
+        local[2] < min[2] || local[2] >= maxExclusive[2]
+      ) {
+        return null;
+      }
+      const key = `${local[0] >> 4}_${local[1] >> 4}_${local[2] >> 4}`;
+      const chunk =
+        placement.volume.chunks.get(key) ??
+        placement.volume.chunks.get(`${local[0] >> 4},${local[1] >> 4},${local[2] >> 4}`) ??
+        null;
+      if (!chunk) return null;
+      const idx = ((local[1] & 15) << 8) | ((local[2] & 15) << 4) | (local[0] & 15);
+      const state = chunk.palette[chunk.indices[idx]!];
+      if (!state || isAirLike(state.id, VANILLA_AIR_LIKE)) return null;
+      return state;
+    };
+
+    hasStateConflict = false;
+    hasSameState = false;
+    totalSameState = 0;
+    totalStateConflict = 0;
+    sameStatePositions.length = 0;
+    stateConflictPositions.length = 0;
+
+    for (const entry of entries) {
+      const fullOwners: string[] = [];
+      const states: BlockStateId[] = [];
+      for (const vp of placementsByIndex) {
+        const st = stateAt(vp.placement, entry.position);
+        if (st) {
+          fullOwners.push(vp.placement.id);
+          states.push(st);
+        }
+      }
+      if (fullOwners.length > 0) entry.owners = fullOwners;
+
+      const allSame = states.every((st) => statesEqual(st, states[0]!));
+      entry.category = allSame ? 'same-state' : 'state-conflict';
+      entry.currentState = topWins ? states[states.length - 1]! : states[0]!;
+      entry.winningOwner = topWins ? fullOwners[fullOwners.length - 1]! : fullOwners[0]!;
+
+      if (allSame) {
+        hasSameState = true;
+        totalSameState++;
+        sameStatePositions.push(entry.position);
+      } else {
+        hasStateConflict = true;
+        totalStateConflict++;
+        stateConflictPositions.push(entry.position);
+      }
+    }
+
+    overallCategory = hasStateConflict ? 'state-conflict' : hasSameState ? 'same-state' : 'clean';
+  }
+
   return {
     category: overallCategory,
     entries,

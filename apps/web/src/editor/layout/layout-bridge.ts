@@ -140,6 +140,7 @@ export function createWorkspaceControllers(
 
   const storageKey = options.storageKey ?? DEFAULT_LAYOUT_STORAGE_KEY;
   const initialWindow = options.initialWindow ?? { width: 1280, height: 720 };
+  const session = (store as { session?: { query: (q: unknown) => unknown } }).session;
 
   // --------------------------------------------------------------------------
   // 1. Layout Controller with Auto-Persistence
@@ -234,10 +235,62 @@ export function createWorkspaceControllers(
   let selectedPlacementIds: string[] = [];
   let expandedGroupIds = new Set<string>();
 
+  // Overlap conflicts per placement id. Computed lazily from detectConflicts filtered to
+  // each placement's world bounds (the scene-wide fast path reports each overlapping
+  // position only once, for the first pair, so it would miss later placements), and
+  // refreshed whenever the project revision changes.
+  let conflictByPlacement = new Map<string, ConflictIndicator>();
+  let conflictCacheRevision = -1;
+
+  function refreshConflictIndicators(): void {
+    const snap = store.getSnapshot();
+    const project = snap.project;
+    const revision = project?.revision ?? 0;
+    if (revision === conflictCacheRevision) return;
+    conflictCacheRevision = revision;
+    conflictByPlacement = new Map();
+
+    if (!project || !session) return;
+    for (const p of project.placements as Placement[]) {
+      try {
+        const min = p.volume.bounds.min;
+        const max = p.volume.bounds.maxExclusive;
+        const bounds = {
+          min: [
+            min[0] + p.transform.translation[0],
+            min[1] + p.transform.translation[1],
+            min[2] + p.transform.translation[2],
+          ],
+          maxExclusive: [
+            max[0] + p.transform.translation[0],
+            max[1] + p.transform.translation[1],
+            max[2] + p.transform.translation[2],
+          ],
+        };
+        const res = session.query({
+          type: 'detectConflicts',
+          bounds,
+          includeClean: false,
+        }) as { entries?: Array<{ category: string; owners: string[] }> };
+        for (const entry of res?.entries ?? []) {
+          if (entry.category === 'clean' || !entry.owners.includes(p.id)) continue;
+          const indicator: ConflictIndicator = entry.category === 'state-conflict' ? 'state' : 'same-state';
+          // state-conflict outranks same-state for a row
+          if (indicator === 'state' || conflictByPlacement.get(p.id) !== 'state') {
+            conflictByPlacement.set(p.id, indicator);
+          }
+        }
+      } catch {
+        // Conflict detection is advisory for the outliner; never break row rendering.
+      }
+    }
+  }
+
   function computePlacementRows(): PlacementRow[] {
     const snap = store.getSnapshot();
     const placements: Placement[] = snap.project?.placements ?? [];
     const importGroups: ImportGroup[] = snap.project?.importGroups ?? [];
+    refreshConflictIndicators();
 
     return placements.map((p: Placement) => {
       const min = p.volume?.bounds?.min ?? [0, 0, 0];
@@ -253,7 +306,7 @@ export function createWorkspaceControllers(
         depth: Math.max(0, max[2] - min[2]),
         visible: p.visible,
         locked: p.locked,
-        conflict: 'none' as ConflictIndicator,
+        conflict: conflictByPlacement.get(p.id) ?? 'none',
       };
     });
   }
@@ -267,6 +320,102 @@ export function createWorkspaceControllers(
       expanded: expandedGroupIds.has(g.id),
       placementIds: [...g.placementIds],
     }));
+  }
+
+  // --------------------------------------------------------------------------
+  // 2b. Outliner context-menu actions (SUBSPEC-G §6.2, wired to the session)
+  // --------------------------------------------------------------------------
+  const findPlacement = (id: string): Placement | undefined =>
+    (store.getSnapshot().project?.placements as Placement[] | undefined)?.find((p) => p.id === id);
+
+  function afterStructureChange(): void {
+    selectPlacement(null);
+  }
+
+  function duplicatePlacement(id: string): void {
+    const p = findPlacement(id);
+    if (!p || p.locked) return;
+    const width = Math.max(1, p.volume.bounds.maxExclusive[0] - p.volume.bounds.min[0]) + 1;
+    void store.execute({ type: 'placement:duplicate', placementId: id, offset: [width, 0, 0] });
+  }
+
+  function deletePlacement(id: string): void {
+    if (findPlacement(id)?.locked) return;
+    void store.execute({ type: 'placement:delete', placementId: id });
+    afterStructureChange();
+  }
+
+  function bakePlacement(id: string): void {
+    if (findPlacement(id)?.locked) return;
+    void store.execute({ type: 'bake', placementIds: [id] });
+    afterStructureChange();
+  }
+
+  function setOrigin(id: string): void {
+    if (findPlacement(id)?.locked) return;
+    selectPlacement(id);
+    // The origin editor lives in the inspector; selecting the row opens it.
+  }
+
+  function focusPlacement(id: string): void {
+    selectPlacement(id);
+    store.setSelectedTool('select');
+  }
+
+  function groupPlacements(id: string): void {
+    if (findPlacement(id)?.locked) return;
+    const ids = selectedPlacementIds.length > 1 ? selectedPlacementIds : [id];
+    const project = store.getSnapshot().project;
+    if (!project) return;
+    const groupId = `group-${Date.now()}`;
+    const group = {
+      id: groupId,
+      name: `Group (${ids.length})`,
+      sourceFilename: '',
+      placementIds: [...ids],
+      sourceFormat: 'schem-v3' as const,
+    };
+    project.importGroups.push(group);
+    for (const g of project.importGroups) {
+      if (g.id !== groupId) g.placementIds = g.placementIds.filter((pid: string) => !ids.includes(pid));
+    }
+    expandedGroupIds.add(groupId);
+    sync();
+  }
+
+  function ungroupPlacements(id: string): void {
+    if (findPlacement(id)?.locked) return;
+    const ids = selectedPlacementIds.length > 1 ? selectedPlacementIds : [id];
+    const project = store.getSnapshot().project;
+    if (!project) return;
+    for (const g of project.importGroups) {
+      g.placementIds = g.placementIds.filter((pid: string) => !ids.includes(pid));
+    }
+    project.importGroups = project.importGroups.filter((g: ImportGroup) => g.placementIds.length > 0);
+    sync();
+  }
+
+  function runContextAction(action: string, id: string): void {
+    switch (action) {
+      case 'duplicate': return duplicatePlacement(id);
+      case 'delete': return deletePlacement(id);
+      case 'bake': return bakePlacement(id);
+      case 'export': return selectPlacement(id);
+      case 'set-origin': return setOrigin(id);
+      case 'focus': return focusPlacement(id);
+      case 'group': return groupPlacements(id);
+      case 'ungroup': return ungroupPlacements(id);
+      case 'hide':
+      case 'show': {
+        const visible = action === 'show';
+        void store.execute({ type: 'placement:setHidden', placementId: id, hidden: !visible, visible });
+        return;
+      }
+      case 'lock':
+      case 'unlock':
+        void store.execute({ type: 'placement:setLocked', placementId: id, locked: action === 'lock' });
+        return;
+    }
   }
 
   const outliner: Outliner = {
@@ -349,11 +498,37 @@ export function createWorkspaceControllers(
         });
       }
     },
-    movePlacement: (_id, _toIndex) => {
-      // In-memory precedence reordering placeholder
+    movePlacement: (id, toIndex) => {
+      // toIndex is in display order (0 = top = highest priority); the array is
+      // bottom-to-top under top-wins, so translate before dispatching.
+      const order = outliner.precedenceOrder();
+      if (!order.includes(id)) return;
+      const policy = store.getSnapshot().project?.overlapPolicy ?? 'top-wins';
+      const arrIndex = policy === 'top-wins' ? order.length - 1 - toIndex : toIndex;
+      void store.execute({ type: 'placement:reorder', placementId: id, toIndex: arrIndex });
     },
-    moveSelectionUp: () => {},
-    moveSelectionDown: () => {},
+    moveSelectionUp: () => {
+      if (selectedPlacementIds.length === 0) return;
+      const order = outliner.precedenceOrder();
+      for (const id of selectedPlacementIds) {
+        const idx = order.indexOf(id);
+        if (idx > 0) {
+          outliner.movePlacement(id, idx - 1);
+          break;
+        }
+      }
+    },
+    moveSelectionDown: () => {
+      if (selectedPlacementIds.length === 0) return;
+      const order = outliner.precedenceOrder();
+      for (const id of [...selectedPlacementIds].reverse()) {
+        const idx = order.indexOf(id);
+        if (idx !== -1 && idx < order.length - 1) {
+          outliner.movePlacement(id, idx + 1);
+          break;
+        }
+      }
+    },
     select: (id, mode) => {
       if (mode === 'replace') {
         selectedPlacementIds = [id];
@@ -364,37 +539,61 @@ export function createWorkspaceControllers(
           selectedPlacementIds.push(id);
         }
       } else if (mode === 'range') {
-        if (!selectedPlacementIds.includes(id)) {
-          selectedPlacementIds.push(id);
+        const order = outliner.precedenceOrder();
+        const anchor = selectedPlacementIds[0] ?? id;
+        const a = order.indexOf(anchor);
+        const b = order.indexOf(id);
+        if (a === -1 || b === -1) {
+          selectedPlacementIds = [id];
+        } else {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          selectedPlacementIds = order.slice(lo, hi + 1);
         }
       }
-      selectPlacement(selectedPlacementIds[0] ?? null);
+      // Show the primary row in the inspector without clobbering the multi-selection.
+      const primary = selectedPlacementIds[0] ?? null;
+      updateInspectorForPlacement(primary ? findPlacement(primary) : null);
     },
     clearSelection: () => {
       selectedPlacementIds = [];
       selectPlacement(null);
     },
     selectedIds: () => [...selectedPlacementIds],
-    precedenceOrder: () => computePlacementRows().map((r) => r.id),
+    precedenceOrder: () => computePlacementRows().map((r) => r.id).reverse(),
     contextMenuActions: (id) => {
-      const p = (store.getSnapshot().project.placements as Placement[]).find((x: Placement) => x.id === id);
+      const p = findPlacement(id);
       const isLocked = p?.locked ?? false;
+      const blocked = new Set(['duplicate', 'delete', 'bake', 'set-origin', 'group', 'ungroup']);
       return [
-        { action: 'duplicate', enabled: !isLocked },
-        { action: 'delete', enabled: !isLocked },
-        { action: 'bake', enabled: !isLocked },
-        { action: 'export', enabled: true },
-        { action: 'set-origin', enabled: !isLocked },
-        { action: 'focus', enabled: true },
-        { action: p?.visible ? 'hide' : 'show', enabled: true },
-        { action: isLocked ? 'unlock' : 'lock', enabled: true },
-      ];
+        'duplicate', 'delete', 'bake', 'export', 'set-origin', 'focus', 'group', 'ungroup',
+        p?.visible ? 'hide' : 'show', isLocked ? 'unlock' : 'lock',
+      ].map((action) => ({ action, enabled: !(isLocked && blocked.has(action)) }));
+    },
+    runContextAction: (action, id) => {
+      runContextAction(action, id);
+    },
+    rename: (id, name) => {
+      const p = findPlacement(id);
+      if (!p || p.locked || !name.trim() || name === p.name) return;
+      void store.execute({ type: 'placement:rename', placementId: id, name: name.trim() });
+    },
+    setPlacement: (id, patch) => {
+      if (patch.visible !== undefined) {
+        void store.execute({ type: 'placement:setHidden', placementId: id, hidden: !patch.visible, visible: patch.visible });
+      }
+      if (patch.locked !== undefined) {
+        void store.execute({ type: 'placement:setLocked', placementId: id, locked: patch.locked });
+      }
+      if (patch.name !== undefined) outliner.rename(id, patch.name);
     },
     isLocked: (id) => {
       const p = (store.getSnapshot().project.placements as Placement[]).find((x: Placement) => x.id === id);
       return p?.locked ?? false;
     },
-    conflictOf: (_id) => 'none',
+    conflictOf: (id) => {
+      refreshConflictIndicators();
+      return conflictByPlacement.get(id) ?? 'none';
+    },
   };
 
   // --------------------------------------------------------------------------

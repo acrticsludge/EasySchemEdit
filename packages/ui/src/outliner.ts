@@ -48,6 +48,10 @@ export type Outliner = {
   bulkVisibility(ids: string[], visible: boolean): void;
   bulkLock(ids: string[], locked: boolean): void;
   bulkDelete(ids: string[]): void;
+  /** Rename a placement row. Unknown ids are a no-op. */
+  rename(id: string, name: string): void;
+  /** Replace a row's data after an external store change (visibility, lock, name, conflict, ...). */
+  setPlacement(id: string, patch: Partial<Omit<PlacementRow, 'id'>>): void;
   movePlacement(id: string, toIndex: number): void;
   moveSelectionUp(): void;
   moveSelectionDown(): void;
@@ -56,6 +60,8 @@ export type Outliner = {
   selectedIds(): string[];
   precedenceOrder(): string[];
   contextMenuActions(id: string): { action: string; enabled: boolean }[];
+  /** Perform a context-menu action on a placement (duplicate, delete, bake, group, ...). */
+  runContextAction(action: string, id: string): void;
   isLocked(id: string): boolean;
   conflictOf(id: string): ConflictIndicator;
 };
@@ -196,6 +202,14 @@ export function createOutliner(options?: OutlinerOptions): Outliner {
     }
   }
 
+  function rename(id: string, name: string): void {
+    if (placements[id]) placements[id].name = name;
+  }
+
+  function setPlacement(id: string, patch: Partial<Omit<PlacementRow, 'id'>>): void {
+    if (placements[id]) placements[id] = { ...placements[id], ...patch };
+  }
+
   function movePlacement(id: string, toIndex: number): void {
     const from = precedence.indexOf(id);
     if (from === -1) return;
@@ -276,6 +290,36 @@ export function createOutliner(options?: OutlinerOptions): Outliner {
     });
   }
 
+  function runContextAction(action: string, id: string): void {
+    const placement = placements[id];
+    if (!placement) return;
+    switch (action) {
+      case 'duplicate':
+        if (!placement.locked) {
+          placements[`${id}-copy`] = { ...placement, id: `${id}-copy`, name: `${placement.name} (Copy)` };
+          precedence.push(`${id}-copy`);
+        }
+        return;
+      case 'delete':
+        bulkDelete([id]);
+        return;
+      case 'hide':
+        bulkVisibility([id], false);
+        return;
+      case 'show':
+        bulkVisibility([id], true);
+        return;
+      case 'lock':
+        bulkLock([id], true);
+        return;
+      case 'unlock':
+        bulkLock([id], false);
+        return;
+      default:
+        return;
+    }
+  }
+
   function isLocked(id: string): boolean {
     return placements[id]?.locked ?? false;
   }
@@ -296,6 +340,8 @@ export function createOutliner(options?: OutlinerOptions): Outliner {
     bulkVisibility,
     bulkLock,
     bulkDelete,
+    rename,
+    setPlacement,
     movePlacement,
     moveSelectionUp,
     moveSelectionDown,
@@ -304,6 +350,7 @@ export function createOutliner(options?: OutlinerOptions): Outliner {
     selectedIds,
     precedenceOrder,
     contextMenuActions,
+    runContextAction,
     isLocked,
     conflictOf,
   };

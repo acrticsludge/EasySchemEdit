@@ -132,6 +132,10 @@ interface SessionHistoryDelta {
   deletedPlacements: Array<{ index: number; placement: Placement }>;
   selectionBefore?: SelectionState;
   selectionAfter?: SelectionState;
+  // Placement id order before/after the command, set only when precedence changed.
+  // Undo/redo restores the order because our deltas patch placements in place.
+  placementsOrderBefore?: string[];
+  placementsOrderAfter?: string[];
 }
 
 // ============================================================================
@@ -526,7 +530,9 @@ function isNonVoxelMutatingCommand(type: string): boolean {
     norm === 'clipboard:copy' ||
     norm === 'copy' ||
     norm === 'clipboard:delete' ||
-    norm === 'clipboard:clear'
+    norm === 'clipboard:clear' ||
+    norm === 'clipboard:rotate' ||
+    norm === 'clipboard:flip'
   ) {
     return true;
   }
@@ -807,6 +813,14 @@ export class EditorSession {
         selectionAfter: { ...this.selection },
       };
 
+      const orderChanged =
+        prevProject.placements.length === this.project.placements.length &&
+        prevProject.placements.some((p, i) => p.id !== this.project.placements[i]?.id);
+      if (orderChanged) {
+        delta.placementsOrderBefore = prevProject.placements.map((p) => p.id);
+        delta.placementsOrderAfter = this.project.placements.map((p) => p.id);
+      }
+
       const historyEntry: HistoryEntry = {
         id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         type: mapHistoryType(cmd.type),
@@ -959,6 +973,12 @@ export class EditorSession {
       this.selection = { ...delta.selectionBefore };
     }
 
+    // 4b. Restore placement precedence order if the command changed it
+    if (delta.placementsOrderBefore) {
+      this.applyPlacementOrder(delta.placementsOrderBefore);
+      for (const id of delta.placementsOrderBefore) affectedPlacementIds.push(id);
+    }
+
     // 5. Monotonic revision increment (SUBSPEC-C C7)
     this.project.revision++;
     const newRevision = this.project.revision;
@@ -1078,6 +1098,12 @@ export class EditorSession {
     // 4. Restore selection
     if (delta.selectionAfter) {
       this.selection = { ...delta.selectionAfter };
+    }
+
+    // 4b. Restore placement precedence order if the command changed it
+    if (delta.placementsOrderAfter) {
+      this.applyPlacementOrder(delta.placementsOrderAfter);
+      for (const id of delta.placementsOrderAfter) affectedPlacementIds.push(id);
     }
 
     // 5. Monotonic revision increment
@@ -1632,6 +1658,30 @@ export class EditorSession {
       return { ok: true, affectedPlacementIds: [placement.id] };
     }
 
+    if (norm === 'placement:reorder') {
+      const c = cmd as { placementId?: string; fromIndex?: number; toIndex: number };
+      const placements = this.project.placements;
+      const fromIndex = c.fromIndex ?? placements.findIndex((p) => p.id === c.placementId);
+      if (fromIndex < 0 || fromIndex >= placements.length) {
+        return {
+          ok: false,
+          error: { code: 'NOT_FOUND', message: `Placement ${c.placementId ?? `at index ${fromIndex}`} not found` },
+        };
+      }
+      if (c.toIndex < 0 || c.toIndex >= placements.length) {
+        return {
+          ok: false,
+          error: { code: 'ENGINE_INVARIANT_VIOLATION', message: `Reorder target ${c.toIndex} out of range [0, ${placements.length})` },
+        };
+      }
+      if (fromIndex === c.toIndex) {
+        return { ok: true, affectedPlacementIds: [placements[fromIndex]!.id] };
+      }
+      const [moved] = placements.splice(fromIndex, 1);
+      placements.splice(c.toIndex, 0, moved!);
+      return { ok: true, affectedPlacementIds: [moved!.id] };
+    }
+
     if (norm === 'placement:setorigin') {
       const c = cmd as { placementId: string; origin: Vec3Half; keepBlocksInPlace?: boolean };
       const placement = this.project.placements.find((p) => p.id === c.placementId);
@@ -1805,23 +1855,42 @@ export class EditorSession {
 
       let op: RegionOperation;
       if (norm.includes('fill')) {
-        op = { kind: 'fill', state: (cmd as { block: BlockStateId }).block };
+        const fc = cmd as { block?: BlockStateId; pattern?: string; seed?: number };
+        if (!fc.block && !fc.pattern) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENT', message: 'region:fill requires block or pattern' } };
+        }
+        op = { kind: 'fill', state: fc.block ?? CANONICAL_AIR, pattern: fc.pattern, seed: fc.seed };
       } else if (norm.includes('replace')) {
-        const rc = cmd as { matcher: any; replacement: BlockStateId; preserveProperties?: boolean };
-        op = { kind: 'replace', matcher: rc.matcher, replacement: rc.replacement, preserveProperties: !!rc.preserveProperties };
+        const rc = cmd as { matcher: any; replacement?: BlockStateId; preserveProperties?: boolean; pattern?: string; seed?: number };
+        if (!rc.replacement && !rc.pattern) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENT', message: 'region:replace requires replacement or pattern' } };
+        }
+        op = {
+          kind: 'replace',
+          matcher: rc.matcher,
+          replacement: rc.replacement ?? CANONICAL_AIR,
+          preserveProperties: !!rc.preserveProperties,
+          pattern: rc.pattern,
+          seed: rc.seed,
+        };
       } else if (norm.includes('delete')) {
         const dc = cmd as { removeBlockEntities?: boolean; removeEntities?: boolean };
         op = { kind: 'delete', removeBlockEntities: dc.removeBlockEntities, removeEntities: dc.removeEntities };
       } else if (norm.includes('hollow')) {
         op = { kind: 'hollow', shellThickness: (cmd as { shellThickness?: number }).shellThickness };
       } else {
-        const wc = cmd as { wallBlock: BlockStateId; fillInterior?: BlockStateId | null; includeTop?: boolean; includeBottom?: boolean };
+        const wc = cmd as { wallBlock?: BlockStateId; fillInterior?: BlockStateId | null; includeTop?: boolean; includeBottom?: boolean; pattern?: string; seed?: number };
+        if (!wc.wallBlock && !wc.pattern) {
+          return { ok: false, error: { code: 'INVALID_ARGUMENT', message: 'region:walls requires wallBlock or pattern' } };
+        }
         op = {
           kind: 'walls',
-          wallBlock: wc.wallBlock,
+          wallBlock: wc.wallBlock ?? CANONICAL_AIR,
           fillInterior: wc.fillInterior ?? null,
           includeTop: wc.includeTop ?? true,
           includeBottom: wc.includeBottom ?? true,
+          pattern: wc.pattern,
+          seed: wc.seed,
         };
       }
 
@@ -2005,6 +2074,36 @@ export class EditorSession {
       return { ok: true, affectedPlacementIds: [] };
     }
 
+    if (norm === 'clipboard:rotate' || norm === 'clipboard_rotate') {
+      const c = cmd as { entryId?: string; rotationY: 90 | 180 | 270 };
+      const rotated = this.clipboard.rotateEntry(c.entryId, c.rotationY ?? 90);
+      if (!rotated) {
+        return {
+          ok: false,
+          error: {
+            code: c.entryId ? 'NOT_FOUND' : 'CLIPBOARD_EMPTY',
+            message: c.entryId ? `Clipboard entry not found: ${c.entryId}` : 'No clipboard entry to rotate',
+          },
+        };
+      }
+      return { ok: true, affectedPlacementIds: [] };
+    }
+
+    if (norm === 'clipboard:flip' || norm === 'clipboard_flip') {
+      const c = cmd as { entryId?: string; axis: 'x' | 'z' };
+      const flipped = this.clipboard.flipEntry(c.entryId, c.axis ?? 'x');
+      if (!flipped) {
+        return {
+          ok: false,
+          error: {
+            code: c.entryId ? 'NOT_FOUND' : 'CLIPBOARD_EMPTY',
+            message: c.entryId ? `Clipboard entry not found: ${c.entryId}` : 'No clipboard entry to flip',
+          },
+        };
+      }
+      return { ok: true, affectedPlacementIds: [] };
+    }
+
     // ── Bake ──
     if (norm === 'bake' || norm === 'bake:placements') {
       const c = cmd as {
@@ -2138,6 +2237,22 @@ export class EditorSession {
         }
       }
     }
+  }
+
+  // Reorder this.project.placements to match a recorded id order.
+  // Ids missing from the current project are skipped; unknown extras stay at the end.
+  private applyPlacementOrder(order: string[]): void {
+    const byId = new Map(this.project.placements.map((p) => [p.id, p]));
+    const reordered: Placement[] = [];
+    for (const id of order) {
+      const p = byId.get(id);
+      if (p) {
+        reordered.push(p);
+        byId.delete(id);
+      }
+    }
+    for (const p of byId.values()) reordered.push(p);
+    this.project.placements = reordered;
   }
 
   private computeDeltas(
