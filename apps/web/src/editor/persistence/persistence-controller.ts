@@ -68,6 +68,13 @@ export interface PersistenceControllerOptions {
   autosaveDebounceMs?: number;
 }
 
+/** Metadata the caller already has (e.g. from the workspace tree), to avoid extra round-trips. */
+export interface OpenSchematicMeta {
+  name?: string;
+  projectId?: string;
+  revision?: number;
+}
+
 export interface SavedProjectSummary {
   id: string;
   name: string;
@@ -152,6 +159,9 @@ export class ProjectPersistenceController {
   private isAutosaving = false;
   private activeCloudProjectId: string | null = null;
   private activeCloudSchematicId: string | null = null;
+  private static readonly ARCHIVE_CACHE_LIMIT = 6;
+  // Compressed archives by schematic id, validated against the revision the caller expects.
+  private readonly archiveCache = new Map<string, { revision: number; bytes: Uint8Array }>();
 
   constructor(
     store: IPersistenceSessionStore | EditorSessionStore,
@@ -405,6 +415,8 @@ export class ProjectPersistenceController {
       revision: nextRevision,
       placementCount,
     });
+    // Keep the cache in sync with what was just saved so switching back is instant.
+    this.cacheArchive(summary.id, summary.revision, zipBytes);
 
     if (this.store.session) {
       const sessionProj = (this.store.session as any).project;
@@ -433,25 +445,57 @@ export class ProjectPersistenceController {
   /**
    * Fetches a cloud schematic's .vxproj archive from R2, unpacks it,
    * replaces the active project in the session store, and sets activeCloudSchematicId.
+   * When `meta` carries the tree's name/projectId/revision, the archive is reused from
+   * cache if the revision still matches and the metadata round-trip is skipped.
    */
-  public async openSchematicFromCloud(schematicId: string): Promise<Project> {
-    const bytes = await loadSchematicArchiveApi(schematicId);
+  public async openSchematicFromCloud(
+    schematicId: string,
+    meta?: OpenSchematicMeta,
+  ): Promise<Project> {
+    let bytes: Uint8Array;
+    const cached = this.archiveCache.get(schematicId);
+    if (cached && meta?.revision !== undefined && cached.revision === meta.revision) {
+      bytes = cached.bytes;
+    } else {
+      bytes = await loadSchematicArchiveApi(schematicId);
+      if (meta?.revision !== undefined) {
+        this.cacheArchive(schematicId, meta.revision, bytes);
+      }
+    }
     const project = await unpackVxprojArchiveAsync(bytes);
-    try {
-      const meta = await getSchematicApi(schematicId);
-      if (meta && meta.name) {
-        project.name = meta.name;
+    if (meta?.name) {
+      project.name = meta.name;
+    }
+    if (meta?.projectId) {
+      this.activeCloudProjectId = meta.projectId;
+    }
+    if (!meta?.name || !meta?.projectId) {
+      try {
+        const fetched = await getSchematicApi(schematicId);
+        if (!meta?.name && fetched && fetched.name) {
+          project.name = fetched.name;
+        }
+        if (!meta?.projectId && fetched && fetched.projectId) {
+          this.activeCloudProjectId = fetched.projectId;
+        }
+      } catch {
+        // Non-fatal if metadata fetch fails; keep archive name
       }
-      if (meta && meta.projectId) {
-        this.activeCloudProjectId = meta.projectId;
-      }
-    } catch {
-      // Non-fatal if metadata fetch fails; keep archive name
     }
     await this.replaceProjectInSession(project, true);
     this.activeCloudSchematicId = schematicId;
     this.markClean();
     return project;
+  }
+
+  private cacheArchive(id: string, revision: number, bytes: Uint8Array): void {
+    this.archiveCache.delete(id);
+    this.archiveCache.set(id, { revision, bytes });
+    while (this.archiveCache.size > ProjectPersistenceController.ARCHIVE_CACHE_LIMIT) {
+      const oldest = this.archiveCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.archiveCache.delete(oldest);
+    }
   }
 
   // ==========================================================================
@@ -1018,5 +1062,6 @@ export class ProjectPersistenceController {
       this.autosaveWorker.terminate();
       this.autosaveWorker = null;
     }
+    this.archiveCache.clear();
   }
 }

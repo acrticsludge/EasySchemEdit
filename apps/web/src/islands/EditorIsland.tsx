@@ -83,9 +83,12 @@ import { getMcpSyncState, updateMcpSyncState, serializeClipboardEntries } from '
 import { LoginModal } from '../components/LoginModal.tsx';
 import { FirstProjectModal } from '../components/FirstProjectModal.tsx';
 import { McpConnectModal } from '../components/McpConnectModal.tsx';
-
-const DEFAULT_GUEST_PROJECT_ID = 'guest-project-draft';
-const DEFAULT_GUEST_SCHEMATIC_ID = 'guest-schem-untitled';
+import {
+  DEFAULT_GUEST_PROJECT_ID,
+  DEFAULT_GUEST_SCHEMATIC_ID,
+  selectGuestSchematicsToMigrate,
+  type GuestWorkInput,
+} from '../editor/guest-workspace.ts';
 
 function createDefaultGuestProjects(): WorkspaceProjectNode[] {
   return [
@@ -730,7 +733,11 @@ export default function EditorIsland() {
               setActiveProjectId(projToOpen.id);
               runtime.persistence.setActiveCloudProjectId(projToOpen.id);
               if (schemToOpen) {
-                await runtime.persistence.openSchematicFromCloud(schemToOpen.id);
+                await runtime.persistence.openSchematicFromCloud(schemToOpen.id, {
+                  name: schemToOpen.name,
+                  projectId: projToOpen.id,
+                  revision: schemToOpen.revision,
+                });
                 if (active) {
                   lastKnownCloudSchematicIdRef.current = schemToOpen.id;
                   setActiveSchematicId(schemToOpen.id);
@@ -962,7 +969,9 @@ export default function EditorIsland() {
       try {
         if (activeSchematicId) {
           const currentProj = runtime.persistence.getCurrentProject();
-          if (currentProj) {
+          // Only cache real work. Caching the empty default draft would make it
+          // look like guest work and get it migrated into the cloud on sign-in.
+          if (currentProj && (currentProj.placements.length > 0 || runtime.persistence.isDirty())) {
             guestBuffersRef.current.set(activeSchematicId, packVxprojArchive(currentProj));
           }
         }
@@ -1015,20 +1024,16 @@ export default function EditorIsland() {
 
       try {
         const currentPlacements = runtime.store.getSnapshot().project.placements;
-        const isCurrentDirty = runtime.persistence.isDirty();
-        const hasBuffers = guestBuffersRef.current.size > 0;
-        const isNotDefaultSingleGuest =
-          workspaceProjects.length > 1 ||
-          (workspaceProjects.length === 1 &&
-            (workspaceProjects[0].name !== 'Draft Project' ||
-              workspaceProjects[0].schematics.length > 1 ||
-              (workspaceProjects[0].schematics.length === 1 &&
-                workspaceProjects[0].schematics[0].name !== 'untitled.schem')));
+        const guestWorkInput: GuestWorkInput = {
+          projects: workspaceProjects,
+          bufferedSchematicIds: new Set(guestBuffersRef.current.keys()),
+          activeSchematicId,
+          activePlacementCount: currentPlacements.length,
+          activeIsDirty: runtime.persistence.isDirty(),
+        };
+        const migrationCandidates = selectGuestSchematicsToMigrate(guestWorkInput);
 
-        const hasGuestWork =
-          currentPlacements.length > 0 || isCurrentDirty || hasBuffers || isNotDefaultSingleGuest;
-
-        if (hasGuestWork) {
+        if (migrationCandidates.length > 0) {
           console.info('Migrating guest work to user cloud storage...');
           if (activeSchematicId && currentSchematicForSelectionRef.current === activeSchematicId) {
             saveSchematicSelection(activeSchematicId, {
@@ -1046,12 +1051,17 @@ export default function EditorIsland() {
           let newActiveSchematicId: string | null = null;
 
           for (const gp of workspaceProjects) {
+            const schematicsToMigrate = migrationCandidates
+              .filter((candidate) => candidate.project.id === gp.id)
+              .map((candidate) => candidate.schematic);
+            if (schematicsToMigrate.length === 0) continue;
+
             const cloudProj = await createCloudProject(gp.name);
             if (!newActiveProjectId && gp.id === activeProjectId) {
               newActiveProjectId = cloudProj.id;
             }
 
-            for (const gs of gp.schematics) {
+            for (const gs of schematicsToMigrate) {
               let projBytes: Uint8Array;
               let pCount = 0;
 
@@ -1107,6 +1117,25 @@ export default function EditorIsland() {
             runtime.persistence.setActiveCloudSchematicId(newActiveSchematicId);
             restoreSelectionForSchematic(newActiveSchematicId);
             runtime.persistence.markClean();
+          } else {
+            // The active guest document was not migrated (e.g. the untouched draft):
+            // open the first cloud schematic instead of leaving the guest draft active.
+            const firstProj = tree[0];
+            if (firstProj) {
+              setActiveProjectId(firstProj.id);
+              runtime.persistence.setActiveCloudProjectId(firstProj.id);
+              const firstSchem = firstProj.schematics[0];
+              if (firstSchem) {
+                await runtime.persistence.openSchematicFromCloud(firstSchem.id, {
+                  name: firstSchem.name,
+                  projectId: firstProj.id,
+                  revision: firstSchem.revision,
+                });
+                setActiveSchematicId(firstSchem.id);
+                runtime.persistence.setActiveCloudSchematicId(firstSchem.id);
+                restoreSelectionForSchematic(firstSchem.id);
+              }
+            }
           }
         } else {
           // Untouched empty guest draft
@@ -1121,7 +1150,11 @@ export default function EditorIsland() {
             runtime.persistence.setActiveCloudProjectId(firstProj.id);
             if (firstProj.schematics.length > 0) {
               const firstSchem = firstProj.schematics[0];
-              await runtime.persistence.openSchematicFromCloud(firstSchem.id);
+              await runtime.persistence.openSchematicFromCloud(firstSchem.id, {
+                name: firstSchem.name,
+                projectId: firstProj.id,
+                revision: firstSchem.revision,
+              });
               setActiveSchematicId(firstSchem.id);
               runtime.persistence.setActiveCloudSchematicId(firstSchem.id);
               restoreSelectionForSchematic(firstSchem.id);
@@ -1215,11 +1248,12 @@ export default function EditorIsland() {
         currentSchematicForSelectionRef.current = null;
 
         if (!authUser) {
-          if (activeSchematicId) {
-            guestBuffersRef.current.set(
-              activeSchematicId,
-              packVxprojArchive(runtime.persistence.getCurrentProject()),
-            );
+          const currentProj = runtime.persistence.getCurrentProject();
+          if (
+            activeSchematicId &&
+            (currentProj.placements.length > 0 || runtime.persistence.isDirty())
+          ) {
+            guestBuffersRef.current.set(activeSchematicId, packVxprojArchive(currentProj));
           }
           let nextBytes = guestBuffersRef.current.get(schematicId);
           let nextProj: Project;
@@ -1252,7 +1286,19 @@ export default function EditorIsland() {
               await runtime.persistence.saveSchematicToCloud(activeSchematicId);
             }
           }
-          await runtime.persistence.openSchematicFromCloud(schematicId);
+          const targetNode = workspaceProjects
+            .flatMap((p) => p.schematics)
+            .find((s) => s.id === schematicId);
+          await runtime.persistence.openSchematicFromCloud(
+            schematicId,
+            targetNode
+              ? {
+                  name: targetNode.name,
+                  projectId: targetNode.projectId,
+                  revision: targetNode.revision,
+                }
+              : undefined,
+          );
           lastSyncedRevisionRef.current = null;
           lastKnownCloudSchematicIdRef.current = schematicId;
           updateMcpSyncState({ activeProjectId: projectId, activeSchematicId: schematicId }).catch(() => {});
@@ -1558,7 +1604,11 @@ export default function EditorIsland() {
           const remainingSchematics = remainingProjects.flatMap((p) => p.schematics);
           if (remainingSchematics.length > 0) {
             const nextSchem = remainingSchematics[0];
-            await runtime.persistence.openSchematicFromCloud(nextSchem.id);
+            await runtime.persistence.openSchematicFromCloud(nextSchem.id, {
+              name: nextSchem.name,
+              projectId: nextSchem.projectId,
+              revision: nextSchem.revision,
+            });
             setActiveProjectId(nextSchem.projectId);
             setActiveSchematicId(nextSchem.id);
             runtime.persistence.setActiveCloudProjectId(nextSchem.projectId);
@@ -1814,7 +1864,11 @@ export default function EditorIsland() {
           const remaining = updatedProjects.flatMap((p) => p.schematics);
           if (remaining.length > 0) {
             const next = remaining[0];
-            await runtime.persistence.openSchematicFromCloud(next.id);
+            await runtime.persistence.openSchematicFromCloud(next.id, {
+              name: next.name,
+              projectId: next.projectId,
+              revision: next.revision,
+            });
             setActiveProjectId(next.projectId);
             setActiveSchematicId(next.id);
             runtime.persistence.setActiveCloudProjectId(next.projectId);

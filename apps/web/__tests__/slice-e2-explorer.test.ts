@@ -83,6 +83,8 @@ interface MockProjectRecord {
 }
 
 const mockProjects = new Map<string, MockProjectRecord>();
+let archiveFetches = 0;
+let metadataFetches = 0;
 
 function setupMockApi() {
   (globalThis as any).fetch = async (url: string | URL, init?: RequestInit): Promise<Response> => {
@@ -189,6 +191,7 @@ function setupMockApi() {
     // 4. GET /api/schematics/:id
     const getSchemMatch = urlStr.match(/^\/api\/schematics\/([^/]+)$/);
     if (getSchemMatch && method === 'GET') {
+      metadataFetches++;
       const sId = decodeURIComponent(getSchemMatch[1]);
       for (const p of mockProjects.values()) {
         const s = p.schematics.get(sId);
@@ -202,6 +205,7 @@ function setupMockApi() {
     // 5. GET /api/schematics/:id/archive
     const getArchiveMatch = urlStr.match(/^\/api\/schematics\/([^/]+)\/archive$/);
     if (getArchiveMatch && method === 'GET') {
+      archiveFetches++;
       const sId = decodeURIComponent(getArchiveMatch[1]);
       for (const p of mockProjects.values()) {
         const s = p.schematics.get(sId);
@@ -343,6 +347,32 @@ async function runTests() {
   const reopened = await controller.openSchematicFromCloud(schem.id);
   assert(reopened.placements.length === 2, 'Reopened schematic restored 2 placements');
   assert(controller.getActiveCloudSchematicId() === schem.id, 'Active cloud schematic ID preserved');
+
+  console.log('Test 3b: openSchematicFromCloud archive cache...');
+  archiveFetches = 0;
+  metadataFetches = 0;
+  const cachedOpen = await controller.openSchematicFromCloud(schem.id, {
+    name: savedSummary.name,
+    projectId: savedSummary.projectId,
+    revision: savedSummary.revision,
+  });
+  assert(archiveFetches === 0, 'Matching revision reuses the cached archive');
+  assert(metadataFetches === 0, 'Metadata round-trip is skipped when meta is supplied');
+  assert(cachedOpen.name === savedSummary.name, 'Cached open keeps the supplied name');
+
+  archiveFetches = 0;
+  await controller.openSchematicFromCloud(schem.id, {
+    name: savedSummary.name,
+    projectId: savedSummary.projectId,
+    revision: savedSummary.revision + 1,
+  });
+  assert(archiveFetches === 1, 'A stale revision refetches the archive');
+
+  archiveFetches = 0;
+  metadataFetches = 0;
+  await controller.openSchematicFromCloud(schem.id);
+  assert(archiveFetches === 1, 'Opening without a revision bypasses the cache');
+  assert(metadataFetches === 1, 'Opening without meta fetches metadata');
 
   console.log('Test 4: Rename and delete schematic...');
   const renamed = await renameSchematic(schem.id, 'alu-final.schem');
